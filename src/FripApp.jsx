@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
+import { ExcelImport } from "./ExcelImport.jsx";
+import { exportWorkspaceReport, ModuleRouter } from "./BusinessModules.jsx";
+import { calculateProfitLoss } from "./businessAnalytics.js";
 import {
   Activity,
   AlertCircle,
@@ -93,7 +96,11 @@ const initialState = {
   shopName: "My Supermarket",
   transactions: [],
   products: [],
+  suppliers: [],
+  events: [],
+  importHistory: [],
   openingBalances: null,
+  readInsightIds: [],
 };
 
 function localDateKey(date = new Date()) {
@@ -150,6 +157,10 @@ function loadWorkspace() {
         ...parsed,
         transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
         products: Array.isArray(parsed.products) ? parsed.products : [],
+        suppliers: Array.isArray(parsed.suppliers) ? parsed.suppliers : [],
+        events: Array.isArray(parsed.events) ? parsed.events : [],
+        importHistory: Array.isArray(parsed.importHistory) ? parsed.importHistory : [],
+        readInsightIds: Array.isArray(parsed.readInsightIds) ? parsed.readInsightIds : [],
       },
       error: false,
     };
@@ -239,15 +250,6 @@ function amountFor(transactions, type) {
     .reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
 }
 
-function cogsFor(transactions) {
-  return transactions
-    .filter((entry) => isValidTransaction(entry) && (entry.type === "sale" || entry.type === "sale_return"))
-    .reduce((sum, entry) => {
-      const cost = Number(entry.unitCost || 0) * Number(entry.quantity || 0);
-      return sum + (entry.type === "sale" ? cost : -cost);
-    }, 0);
-}
-
 function getBalances(workspace) {
   if (!workspace.openingBalances) return null;
   const balances = { cash: workspace.openingBalances.cash, bank: workspace.openingBalances.bank };
@@ -287,7 +289,7 @@ function useWorkspace() {
   return [workspace, setWorkspace, storageError];
 }
 
-function MetricCard({ title, value, comparison, previousValue, hasPreviousData = true, comparisonLabel, icon: Icon, tone, helper, unknown }) {
+function MetricCard({ title, value, comparison, previousValue, hasPreviousData = true, comparisonLabel, icon: Icon, tone, helper, unknown, unknownLabel = "Set up balance", unknownReason = "Opening balance needed" }) {
   const percent = unknown || comparisonLabel || !hasPreviousData ? null : comparePercent(comparison, previousValue);
   const isPositive = percent !== null && percent >= 0;
   const isExpense = title.toLowerCase().includes("expenses");
@@ -298,10 +300,12 @@ function MetricCard({ title, value, comparison, previousValue, hasPreviousData =
         <span className="metric-title">{title}</span>
         <span className={`metric-icon ${tone}`}><Icon size={18} strokeWidth={1.8} /></span>
       </div>
-      <div className="metric-value">{unknown ? "Set up balance" : CURRENCY.format(value)}</div>
+      <div className={`metric-value${unknown ? " metric-value-unknown" : ""}`}>
+        {unknown ? unknownLabel : CURRENCY.format(value)}
+      </div>
       <div className="metric-footer">
         {unknown ? (
-          <span className="comparison neutral"><CircleHelp size={13} /> Opening balance needed</span>
+          <span className="comparison neutral"><CircleHelp size={13} /> {unknownReason}</span>
         ) : comparisonLabel ? (
           <span className="comparison neutral"><CircleHelp size={13} /> {comparisonLabel}</span>
         ) : percent === null ? (
@@ -467,58 +471,68 @@ function getProductSales(transactions, productId, start, end) {
     .reduce((sum, item) => sum + (item.type === "sale" ? 1 : -1) * Number(item.quantity || 0), 0);
 }
 
-function getInsights(workspace, range, previous) {
+function getInsights(workspace) {
   const insights = [];
   const today = localDateKey();
+  const range = { start: addDays(today, -29), end: today };
+  const previous = { start: addDays(today, -59), end: addDays(today, -30) };
+  const addInsight = (category, key, insight) => {
+    insights.push({ id: `${category}-${key}`, category, ...insight });
+  };
   for (const product of workspace.products) {
     if (product.stock <= 0) {
-      insights.push({
+      addInsight("inventory", `stock-${product.id}`, {
         tone: "red",
         title: `${product.name} is out of stock`,
         reason: "There is no sellable stock recorded for this product.",
         action: "Record a purchase to bring stock back in.",
+        target: "Purchases",
       });
     } else if (product.stock <= product.lowStockThreshold) {
-      insights.push({
+      addInsight("inventory", `stock-${product.id}`, {
         tone: "amber",
         title: `${product.name} is running low`,
         reason: `${NUMBER.format(product.stock)} units remain, at or below your ${NUMBER.format(product.lowStockThreshold)}-unit alert.`,
         action: "Review stock and record a purchase if needed.",
+        target: "Purchases",
       });
     }
     if (product.stock > 0 && product.expiryDate && product.expiryDate <= addDays(today, 30)) {
       const expired = product.expiryDate < today;
-      insights.push({
+      addInsight("inventory", `expiry-${product.id}`, {
         tone: expired ? "red" : "amber",
         title: expired ? `${product.name} may be expired` : `${product.name} is nearing expiry`,
         reason: expired
           ? `The expiry date recorded is ${formatDate(product.expiryDate, { day: "numeric", month: "short", year: "numeric" })}.`
           : `The expiry date recorded is ${formatDate(product.expiryDate, { day: "numeric", month: "short", year: "numeric" })}.`,
         action: "Check the pack date and follow your store's food-safety process.",
+        target: "Products & Stock",
       });
     }
     const currentSold = getProductSales(workspace.transactions, product.id, range.start, range.end);
     const previousSold = getProductSales(workspace.transactions, product.id, previous.start, previous.end);
     const rangeDays = Math.round((parseDate(range.end) - parseDate(range.start)) / 86400000) + 1;
     if (rangeDays > 1 && previousSold > 0 && currentSold < previousSold) {
-      insights.push({
+      addInsight("sales", `decline-${product.id}`, {
         tone: "blue",
         title: `${product.name} sales are declining`,
         reason: `Recorded units sold changed from ${NUMBER.format(previousSold)} to ${NUMBER.format(currentSold)} across comparable periods.`,
         action: "Review shelf visibility and avoid reordering until demand is clearer.",
+        target: "Product Analysis",
       });
     }
     const lastSold = workspace.transactions
       .filter((entry) => isValidTransaction(entry) && entry.type === "sale" && entry.productId === product.id)
       .sort((a, b) => b.date.localeCompare(a.date))[0]?.date;
     if (product.stock > 0 && (!lastSold || lastSold < addDays(today, -30))) {
-      insights.push({
+      addInsight("sales", `slow-${product.id}`, {
         tone: "blue",
         title: `${product.name} may be slow-moving`,
         reason: lastSold
           ? `No recorded sale in the last 30 days; last sold ${formatDate(lastSold)}.`
           : "No sales for this product have been recorded yet.",
         action: "Review the shelf quantity and consider a small, clearly priced promotion.",
+        target: "Product Analysis",
       });
     }
   }
@@ -531,14 +545,16 @@ function getInsights(workspace, range, previous) {
     "expense",
   );
   if (previousExpenses > 0 && currentExpenses > previousExpenses * 1.25) {
-    insights.push({
+    addInsight("expenses", "expense-increase", {
       tone: "amber",
       title: "Expenses are higher than the previous period",
       reason: `Recorded expenses are ${Math.round(((currentExpenses - previousExpenses) / previousExpenses) * 100)}% higher.`,
       action: "Review recent expense entries and check for one-off costs.",
+      target: "Profit & Loss",
     });
   }
-  return insights.slice(0, 6);
+  const priority = { red: 0, amber: 1, blue: 2 };
+  return insights.sort((a, b) => priority[a.tone] - priority[b.tone] || a.title.localeCompare(b.title));
 }
 
 function App() {
@@ -568,14 +584,19 @@ function App() {
     [workspace.transactions, prior],
   );
 
-  const sales = amountFor(currentEntries, "sale") - amountFor(currentEntries, "sale_return");
-  const expenses = amountFor(currentEntries, "expense");
-  const netProfit = sales - cogsFor(currentEntries) - expenses;
-  const previousSales = amountFor(previousEntries, "sale") - amountFor(previousEntries, "sale_return");
-  const previousExpenses = amountFor(previousEntries, "expense");
-  const previousProfit = previousSales - cogsFor(previousEntries) - previousExpenses;
+  const currentProfitAndLoss = calculateProfitLoss(currentEntries, range.start, range.end);
+  const previousProfitAndLoss = calculateProfitLoss(previousEntries, prior.start, prior.end);
+  const sales = currentProfitAndLoss.netSales;
+  const expenses = currentProfitAndLoss.expenses;
+  const netProfit = currentProfitAndLoss.netProfit;
+  const previousSales = previousProfitAndLoss.netSales;
+  const previousExpenses = previousProfitAndLoss.expenses;
+  const previousProfit = previousProfitAndLoss.netProfit;
   const balances = getBalances(workspace);
-  const insights = useMemo(() => getInsights(workspace, range, prior), [workspace, range, prior]);
+  const insights = useMemo(() => getInsights(workspace), [workspace]);
+  const readInsightIds = workspace.readInsightIds || [];
+  const readInsightIdSet = new Set(readInsightIds);
+  const unreadInsights = insights.filter((insight) => !readInsightIdSet.has(insight.id));
   const chartData = useMemo(
     () => buildChartData(workspace.transactions, range.start, range.end, chartPeriod),
     [workspace.transactions, range, chartPeriod],
@@ -589,6 +610,49 @@ function App() {
 
   const showToast = (message, tone = "success") => setToast({ message, tone });
   const updateWorkspace = (update) => setWorkspace((previousState) => ({ ...previousState, ...update }));
+  const markInsightRead = (id, read = true) => {
+    updateWorkspace({
+      readInsightIds: read
+        ? [...new Set([...readInsightIds, id])]
+        : readInsightIds.filter((item) => item !== id),
+    });
+  };
+  const markAllInsightsRead = () => updateWorkspace({
+    readInsightIds: [...new Set([...readInsightIds, ...insights.map((insight) => insight.id)])],
+  });
+  const restoreWorkspace = (restoredWorkspace) => {
+    setWorkspace(restoredWorkspace);
+    setNotificationOpen(false);
+    showToast("Workspace restored from backup.");
+  };
+  const clearWorkspace = () => {
+    if (!window.confirm("Erase all FRIP workspace data from this browser? This clears transactions, products, balances, suppliers, events, notifications, import history, and the store name. This cannot be undone.")) return;
+    const clearedWorkspace = {
+      ...initialState,
+      transactions: [],
+      products: [],
+      suppliers: [],
+      events: [],
+      importHistory: [],
+      openingBalances: null,
+      readInsightIds: [],
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(clearedWorkspace));
+    } catch (error) {
+      console.error("Could not clear the FRIP browser workspace.", error);
+      setStorageError(true);
+      showToast("Could not clear workspace data because browser storage is unavailable.", "error");
+      return;
+    }
+    setWorkspace(clearedWorkspace);
+    setStorageError(false);
+    setNotificationOpen(false);
+    setModal(null);
+    setSearch("");
+    setTransactionFilter("all");
+    showToast("All workspace data has been erased. You can import the workbook again.");
+  };
   const renameStore = (name) => {
     updateWorkspace({ shopName: name });
     showToast("Store name updated.");
@@ -658,7 +722,7 @@ function App() {
           const latestPurchase = transaction.type === "purchase"
             ? previousState.transactions
                 .filter((entry) => entry.id !== transaction.id && entry.status !== "cancelled" && entry.type === "purchase" && entry.productId === transaction.productId)
-                .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+                .sort((a, b) => String(b.createdAt || b.date || "").localeCompare(String(a.createdAt || a.date || "")))[0]
             : null;
           products[index] = {
             ...product,
@@ -695,6 +759,171 @@ function App() {
     showToast("Product added to stock.");
   }
 
+  function addSupplier(supplier) {
+    setWorkspace((previousState) => ({
+      ...previousState,
+      suppliers: [{ ...supplier, id: makeId(), createdAt: new Date().toISOString() }, ...previousState.suppliers],
+    }));
+    showToast("Supplier saved to your local workspace.");
+  }
+
+  function removeSupplier(supplier) {
+    if (workspace.transactions.some((entry) => entry.status !== "cancelled" && entry.supplierId === supplier.id)) {
+      showToast("This supplier is linked to a recorded purchase and cannot be removed.", "error");
+      return;
+    }
+    if (!window.confirm(`Remove ${supplier.name} from your supplier directory?`)) return;
+    setWorkspace((previousState) => ({
+      ...previousState,
+      suppliers: previousState.suppliers.filter((item) => item.id !== supplier.id),
+    }));
+    showToast("Supplier removed.");
+  }
+
+  function addEvent(campaign) {
+    setWorkspace((previousState) => ({
+      ...previousState,
+      events: [{ ...campaign, id: makeId(), createdAt: new Date().toISOString() }, ...previousState.events],
+    }));
+    showToast("Event plan saved.");
+  }
+
+  function removeEvent(campaign) {
+    if (!window.confirm(`Remove the plan for ${campaign.name}?`)) return;
+    setWorkspace((previousState) => ({
+      ...previousState,
+      events: previousState.events.filter((item) => item.id !== campaign.id),
+    }));
+    showToast("Event plan removed.");
+  }
+
+  function addImportedData({ type, rows = [], batches = [], openingBalances, importFingerprint }) {
+    if (type === "workbook") {
+      if (importFingerprint && workspace.importHistory?.some((item) => item.fingerprint === importFingerprint)) {
+        showToast("This workbook was already imported. Duplicate transactions were blocked.", "error");
+        return 0;
+      }
+      const inventoryBatch = batches.find((batch) => batch.type === "inventory");
+      const inventoryNames = new Set((inventoryBatch?.rows || []).map((record) =>
+        String(record.name).trim().toLowerCase(),
+      ).filter(Boolean));
+      const duplicateInventoryCount = workspace.products.filter((product) =>
+        inventoryNames.has(String(product.name).trim().toLowerCase()),
+      ).length;
+      const importedCount =
+        batches.reduce((sum, batch) => sum + (batch.rows?.length || 0), 0) -
+        duplicateInventoryCount +
+        (openingBalances ? 1 : 0);
+      setWorkspace((previousState) => {
+        const products = [...previousState.products];
+        const transactions = [...previousState.transactions];
+        const suppliers = [...(previousState.suppliers || [])];
+
+        if (inventoryBatch) {
+          inventoryBatch.rows.forEach((record) => {
+            if (products.some((product) => product.name.toLowerCase() === String(record.name).trim().toLowerCase())) return;
+            products.unshift({
+              ...record,
+              id: makeId(),
+              createdAt: new Date().toISOString(),
+            });
+          });
+        }
+
+        const orderedBatches = ["inventory", "purchases", "sales", "expenses"]
+          .map((batchType) => batches.find((batch) => batch.type === batchType))
+          .filter(Boolean);
+        for (const batch of orderedBatches) {
+          if (batch.type === "inventory") continue;
+          batch.rows.forEach((record) => {
+            let product = null;
+            if (record.productName) {
+              product = products.find((item) => item.name.toLowerCase() === record.productName.toLowerCase());
+            }
+            if (batch.type === "purchases" && record.supplierName) {
+              const supplierName = String(record.supplierName).trim();
+              let supplier = suppliers.find((item) => item.name.toLowerCase() === supplierName.toLowerCase());
+              if (!supplier) {
+                supplier = { id: makeId(), name: supplierName, contact: "", phone: "", email: "", notes: "Imported with purchase data", createdAt: new Date().toISOString() };
+                suppliers.unshift(supplier);
+              }
+              record = { ...record, supplierId: supplier.id, supplierName };
+            }
+            if (record.type !== "expense" && product && record.quantity) {
+              product = { ...product };
+              const index = products.findIndex((item) => item.id === product.id);
+              products[index] = {
+                ...product,
+                stock: Math.max(0, Number(product.stock || 0) + getStockSign(record.type) * Number(record.quantity || 0)),
+                unitCost: record.type === "purchase" ? Number(record.unitCost || product.unitCost || 0) : product.unitCost,
+                lastSoldAt: record.type === "sale" ? record.date : product.lastSoldAt,
+              };
+              record = { ...record, productId: product.id };
+            }
+            transactions.unshift({
+              ...record,
+              id: makeId(),
+              status: "valid",
+              createdAt: new Date().toISOString(),
+            });
+          });
+        }
+
+        return {
+          ...previousState,
+          products,
+          transactions,
+          suppliers,
+          importHistory: importFingerprint
+            ? [{ fingerprint: importFingerprint, importedAt: new Date().toISOString(), count: importedCount }, ...(previousState.importHistory || [])].slice(0, 100)
+            : previousState.importHistory || [],
+          openingBalances: openingBalances || previousState.openingBalances,
+        };
+      });
+      showToast(`${importedCount} valid row${importedCount === 1 ? "" : "s"} imported across the FRIP workspace.`);
+      return importedCount;
+    }
+
+    setWorkspace((previousState) => {
+      if (type === "inventory") {
+        return {
+          ...previousState,
+          products: [
+            ...rows.map((product) => ({ ...product, id: makeId() })),
+            ...previousState.products,
+          ],
+        };
+      }
+
+      const products = [...previousState.products];
+      const transactions = rows.map((row) => {
+        const product = products.find((item) => item.id === row.productId);
+        if (product && row.quantity) {
+          const index = products.indexOf(product);
+          products[index] = {
+            ...product,
+            stock: product.stock + getStockSign(row.type) * row.quantity,
+            unitCost: row.type === "purchase" ? row.unitCost : product.unitCost,
+            lastSoldAt: row.type === "sale" ? row.date : product.lastSoldAt,
+          };
+        }
+        return {
+          ...row,
+          id: makeId(),
+          status: "valid",
+          createdAt: new Date().toISOString(),
+        };
+      });
+      return {
+        ...previousState,
+        products,
+        transactions: [...transactions, ...previousState.transactions],
+      };
+    });
+    showToast(`${rows.length} row${rows.length === 1 ? "" : "s"} imported into your local workspace.`);
+    return rows.length;
+  }
+
   function updateOpeningBalances(cash, bank, date) {
     updateWorkspace({ openingBalances: { cash, bank, date } });
     setModal(null);
@@ -704,8 +933,7 @@ function App() {
   function onNavigate(label) {
     setActivePage(label);
     setMobileNavOpen(false);
-    if (label === "Notifications") setNotificationOpen(true);
-    if (label === "Accounts" && !workspace.openingBalances) setModal("balances");
+    setNotificationOpen(false);
   }
 
   const currentDate = new Intl.DateTimeFormat("en-IN", {
@@ -721,12 +949,12 @@ function App() {
     return workspace.transactions
       .filter((item) => transactionFilter === "all" || item.type === transactionFilter)
       .filter((item) => !normalized || `${item.description} ${item.category} ${item.paymentMethod}`.toLowerCase().includes(normalized))
-      .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+      .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
   }, [workspace.transactions, search, transactionFilter]);
 
   const recentTransactions = workspace.transactions
     .filter((item) => inRange(item.date, range.start, range.end))
-    .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt))
+    .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
     .slice(0, 6);
 
   return (
@@ -765,7 +993,7 @@ function App() {
                 >
                   <Icon size={17} strokeWidth={1.8} />
                   <span>{label}</span>
-                  {label === "Notifications" && insights.length > 0 && <span className="nav-count">{insights.length}</span>}
+                  {label === "Notifications" && unreadInsights.length > 0 && <span className="nav-count">{unreadInsights.length > 99 ? "99+" : unreadInsights.length}</span>}
                 </button>
               ))}
             </div>
@@ -799,20 +1027,21 @@ function App() {
             <div className="notification-wrap">
               <button
                 className={`icon-button notification-button ${notificationOpen ? "selected" : ""}`}
-                aria-label="Open notifications"
+                aria-label={`Open notifications${unreadInsights.length ? `, ${unreadInsights.length} unread` : ""}`}
                 onClick={() => setNotificationOpen((open) => !open)}
               >
                 <Bell size={18} />
-                {insights.length > 0 && <i />}
+                {unreadInsights.length > 0 && <i />}
               </button>
               {notificationOpen && (
                 <div className="notification-popover">
-                  <div className="popover-heading"><strong>Notifications</strong><button className="text-button" onClick={() => setNotificationOpen(false)}>Close</button></div>
-                  {insights.length === 0 ? (
-                    <p className="popover-empty">No business alerts right now. Add stock or sales records to receive relevant updates.</p>
-                  ) : insights.slice(0, 4).map((insight) => (
+                  <div className="popover-heading"><strong>Notifications · {unreadInsights.length} unread</strong><button className="text-button" onClick={() => setNotificationOpen(false)}>Close</button></div>
+                  {unreadInsights.length === 0 ? (
+                    <p className="popover-empty">You’re all caught up. New alerts appear here when the recorded business data changes.</p>
+                  ) : unreadInsights.slice(0, 4).map((insight) => (
                     <div className="popover-item" key={insight.title}><span className={`insight-dot ${insight.tone}`} /><span><strong>{insight.title}</strong><small>{insight.reason}</small></span></div>
                   ))}
+                  <button className="text-button notification-view-all" onClick={() => onNavigate("Notifications")}>View all alerts <ArrowRight size={12} /></button>
                 </div>
               )}
             </div>
@@ -856,6 +1085,7 @@ function App() {
               onNavigate={onNavigate}
               onToast={showToast}
               onRename={renameStore}
+              onExport={() => exportWorkspaceReport(workspace)}
             />
           ) : (
             <SecondaryPage
@@ -872,6 +1102,19 @@ function App() {
               onReturn={openReturn}
               onSettings={() => setModal("balances")}
               onRename={renameStore}
+              onImport={addImportedData}
+              onAddSupplier={addSupplier}
+              onRemoveSupplier={removeSupplier}
+              onAddEvent={addEvent}
+              onRemoveEvent={removeEvent}
+              insights={insights}
+              readInsightIds={readInsightIds}
+              onMarkInsightRead={markInsightRead}
+              onMarkAllInsightsRead={markAllInsightsRead}
+              onRestore={restoreWorkspace}
+              onClearWorkspace={clearWorkspace}
+              balances={balances}
+              onNavigate={onNavigate}
             />
           )}
         </div>
@@ -888,6 +1131,7 @@ function App() {
           onSaveProduct={addProduct}
           onSaveBalances={updateOpeningBalances}
           onStartProduct={() => setModal("product")}
+          suppliers={workspace.suppliers}
           sourceTransaction={returnSource}
         />
       )}
@@ -928,6 +1172,7 @@ function DashboardPage(props) {
     onNavigate,
     onToast,
     onRename,
+    onExport,
   } = props;
 
   const stockCount = workspace.products.reduce((sum, product) => sum + Number(product.stock || 0), 0);
@@ -999,7 +1244,7 @@ function DashboardPage(props) {
           </div>
         </div>
         <div className="welcome-actions">
-          <button className="button button-outline" onClick={() => onToast("Reports are coming in a future release.", "info")}><Download size={15} /> Export report</button>
+          <button className="button button-outline" onClick={onExport}><Download size={15} /> Export report</button>
           <button className="button button-primary" onClick={() => onQuickAction("sale")}><Plus size={16} /> Record a sale</button>
         </div>
       </section>
@@ -1035,7 +1280,7 @@ function DashboardPage(props) {
         <div className="metric-grid">
           <MetricCard title={dateFilter === "today" ? "Today's sales" : "Sales"} value={sales} comparison={sales} previousValue={previousSales} hasPreviousData={previousEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return")} icon={ArrowDownLeft} tone="green" helper={currentEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return") ? "Net of recorded returns" : "No sales recorded this period"} />
           <MetricCard title={dateFilter === "today" ? "Today's expenses" : "Expenses"} value={expenses} comparison={expenses} previousValue={previousExpenses} hasPreviousData={previousEntries.some((entry) => entry.type === "expense")} icon={CreditCard} tone="amber" helper={currentEntries.some((entry) => entry.type === "expense") ? "Operating expenses only" : "No expenses recorded this period"} />
-          <MetricCard title="Net profit" value={netProfit} comparison={netProfit} previousValue={previousProfit} hasPreviousData={previousEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return" || entry.type === "expense")} icon={TrendingUp} tone="blue" helper={currentEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return" || entry.type === "expense") ? "Sales − COGS − expenses" : "No sales or expenses recorded"} />
+          <MetricCard title="Net profit" value={netProfit ?? 0} comparison={netProfit ?? 0} previousValue={previousProfit ?? 0} hasPreviousData={previousEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return" || entry.type === "expense")} icon={TrendingUp} tone="blue" unknown={netProfit === null} unknownLabel="Incomplete" unknownReason="Sale unit costs missing" helper={netProfit === null ? "Add missing sale costs to calculate profit" : currentEntries.some((entry) => entry.type === "sale" || entry.type === "sale_return" || entry.type === "expense") ? "Sales − COGS − expenses" : "No sales or expenses recorded"} />
           <MetricCard
             title="Cash & bank balance"
             value={balances ? balances.cash + balances.bank : 0}
@@ -1113,7 +1358,7 @@ function DashboardPage(props) {
           <div className="ai-heading">
             <span className="ai-mark"><Sparkles size={16} /></span><span><h2>Business intelligence</h2><p>Practical prompts from your recorded store data.</p></span>
           </div>
-          <span className="derived-badge"><span /> Data-derived · AI service not connected</span>
+          <span className="derived-badge"><span /> Data-derived recommendations · AI chat optional</span>
         </div>
         <div className="intelligence-card">
           {insights.length === 0 ? (
@@ -1133,7 +1378,7 @@ function DashboardPage(props) {
               ))}
             </div>
           )}
-          <div className="intelligence-footer"><span><CircleHelp size={13} /> Suggestions are rule-based, not generated by an AI service.</span><button onClick={() => onNavigate("AI Business Advisor")}>About insights <ArrowRight size={13} /></button></div>
+          <div className="intelligence-footer"><span><CircleHelp size={13} /> These recommendations are rule-based; AI chat is available in the Business Advisor.</span><button onClick={() => onNavigate("AI Business Advisor")}>Open advisor <ArrowRight size={13} /></button></div>
         </div>
       </section>
 
@@ -1263,6 +1508,19 @@ function SecondaryPage({
   onReturn,
   onSettings,
   onRename,
+  onImport,
+  onAddSupplier,
+  onRemoveSupplier,
+  onAddEvent,
+  onRemoveEvent,
+  insights,
+  readInsightIds,
+  onMarkInsightRead,
+  onMarkAllInsightsRead,
+  onRestore,
+  onClearWorkspace,
+  balances,
+  onNavigate,
 }) {
   const [transactionPage, setTransactionPage] = useState(0);
   const [sortKey, setSortKey] = useState("date");
@@ -1274,15 +1532,31 @@ function SecondaryPage({
   const [productStockFilter, setProductStockFilter] = useState("all");
   const pageSize = 10;
 
-  if (page === "Transactions") {
-    const sortedTransactions = [...transactions].sort((a, b) => {
+  if (page === "Excel Import") {
+    return <ExcelImport workspace={workspace} onImport={onImport} />;
+  }
+
+  if (page === "Transactions" || page === "Sales" || page === "Purchases") {
+    const transactionSource = page === "Transactions" ? transactions : workspace.transactions;
+    const moduleTransactions = page === "Sales"
+      ? transactionSource.filter((entry) => (entry.type === "sale" || entry.type === "sale_return") && `${entry.description} ${entry.category} ${entry.paymentMethod}`.toLowerCase().includes(search.trim().toLowerCase()))
+      : page === "Purchases"
+        ? transactionSource.filter((entry) => (entry.type === "purchase" || entry.type === "purchase_return") && `${entry.description} ${entry.category} ${entry.paymentMethod}`.toLowerCase().includes(search.trim().toLowerCase()))
+        : transactionSource;
+    const sortedTransactions = [...moduleTransactions].sort((a, b) => {
       const direction = sortDirection === "asc" ? 1 : -1;
       const aValue = sortKey === "amount" ? Number(a.amount) : a[sortKey] || "";
       const bValue = sortKey === "amount" ? Number(b.amount) : b[sortKey] || "";
       return typeof aValue === "number" ? (aValue - bValue) * direction : String(aValue).localeCompare(String(bValue)) * direction;
     });
     const visible = sortedTransactions.slice(transactionPage * pageSize, (transactionPage + 1) * pageSize);
-    const pageCount = Math.max(1, Math.ceil(transactions.length / pageSize));
+    const pageCount = Math.max(1, Math.ceil(moduleTransactions.length / pageSize));
+    const heading = page === "Transactions" ? "Transactions" : page;
+    const description = page === "Sales"
+      ? "Review recorded product sales and customer returns."
+      : page === "Purchases"
+        ? "Review stock purchases and supplier returns."
+        : "Your recorded sales, expenses, and stock purchases.";
     const sortTransactions = (column) => {
       if (column === sortKey) setSortDirection((direction) => direction === "asc" ? "desc" : "asc");
       else {
@@ -1293,10 +1567,10 @@ function SecondaryPage({
     };
     return (
       <section className="secondary-page">
-        <div className="page-title-row"><div><div className="eyebrow">FINANCIAL MANAGEMENT</div><h1>Transactions</h1><p>Your recorded sales, expenses, and stock purchases.</p></div><button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add expense</button></div>
-        <div className="table-tools"><label className="search-field"><Search size={16} /><input placeholder="Search descriptions or categories" value={search} onChange={(event) => { setSearch(event.target.value); setTransactionPage(0); }} /></label><label className="select-wrap"><select value={transactionFilter} onChange={(event) => { setTransactionFilter(event.target.value); setTransactionPage(0); }}><option value="all">All entries</option><option value="sale">Sales</option><option value="sale_return">Sales returns</option><option value="expense">Expenses</option><option value="purchase">Purchases</option><option value="purchase_return">Purchase returns</option></select><ChevronDown size={14} /></label></div>
-        <div className="card-surface"><TransactionTable transactions={visible} workspaceTransactions={workspace.transactions} onCancel={onCancel} onReturn={onReturn} emptyTitle="No transactions recorded" emptyText="Your entries will appear here after you add a sale or expense." onAction={onAdd} sortKey={sortKey} sortDirection={sortDirection} onSort={sortTransactions} /></div>
-        {transactions.length > 0 && <div className="pagination"><span>Showing {transactionPage * pageSize + 1}–{Math.min((transactionPage + 1) * pageSize, transactions.length)} of {transactions.length}</span><div><button className="button button-outline" disabled={transactionPage === 0} onClick={() => setTransactionPage((value) => value - 1)}><ChevronLeft size={14} /> Previous</button><span>Page {transactionPage + 1} of {pageCount}</span><button className="button button-outline" disabled={transactionPage + 1 >= pageCount} onClick={() => setTransactionPage((value) => value + 1)}>Next <ChevronRight size={14} /></button></div></div>}
+        <div className="page-title-row"><div><div className="eyebrow">{page === "Transactions" ? "FINANCIAL MANAGEMENT" : "SHOP MANAGEMENT"}</div><h1>{heading}</h1><p>{description}</p></div><button className="button button-primary" onClick={onAdd}><Plus size={16} /> {page === "Sales" ? "Record sale" : page === "Purchases" ? "Record purchase" : "Add expense"}</button></div>
+        <div className="table-tools"><label className="search-field"><Search size={16} /><input placeholder={`Search ${page.toLowerCase()} or categories`} value={search} onChange={(event) => { setSearch(event.target.value); setTransactionPage(0); }} /></label>{page === "Transactions" && <label className="select-wrap"><select value={transactionFilter} onChange={(event) => { setTransactionFilter(event.target.value); setTransactionPage(0); }}><option value="all">All entries</option><option value="sale">Sales</option><option value="sale_return">Sales returns</option><option value="expense">Expenses</option><option value="purchase">Purchases</option><option value="purchase_return">Purchase returns</option></select><ChevronDown size={14} /></label>}</div>
+        <div className="card-surface"><TransactionTable transactions={visible} workspaceTransactions={workspace.transactions} onCancel={onCancel} onReturn={onReturn} emptyTitle={`No ${heading.toLowerCase()} recorded`} emptyText="Entries will appear here after you record them." onAction={onAdd} sortKey={sortKey} sortDirection={sortDirection} onSort={sortTransactions} /></div>
+        {moduleTransactions.length > 0 && <div className="pagination"><span>Showing {transactionPage * pageSize + 1}–{Math.min((transactionPage + 1) * pageSize, moduleTransactions.length)} of {moduleTransactions.length}</span><div><button className="button button-outline" disabled={transactionPage === 0} onClick={() => setTransactionPage((value) => value - 1)}><ChevronLeft size={14} /> Previous</button><span>Page {transactionPage + 1} of {pageCount}</span><button className="button button-outline" disabled={transactionPage + 1 >= pageCount} onClick={() => setTransactionPage((value) => value + 1)}>Next <ChevronRight size={14} /></button></div></div>}
       </section>
     );
   }
@@ -1339,41 +1613,35 @@ function SecondaryPage({
       </section>
     );
   }
-  if (page === "Accounts" || page === "Settings") {
-    const balances = getBalances(workspace);
+  if (["Profit & Loss", "Reports", "Product Analysis", "Financial Risk", "AI Business Advisor", "Notifications", "Suppliers", "Events & Offers", "Accounts", "Settings"].includes(page)) {
     return (
-      <section className="secondary-page">
-        <div className="page-title-row"><div><div className="eyebrow">YOUR STORE</div><h1>{page}</h1><p>Manage your store name and cash / bank opening balances.</p></div></div>
-        <div className="settings-grid">
-          <div className="card-surface settings-card"><span className="settings-card-icon"><Wallet size={19} /></span><div><h3>Cash & bank balances</h3><p>Set the balances on the day you start tracking. FRIP adds and subtracts recorded transactions to show your running balance.</p></div><div className="settings-balance-row"><span>Cash</span><strong>{balances ? CURRENCY.format(balances.cash) : "Not set"}</strong></div><div className="settings-balance-row"><span>Bank</span><strong>{balances ? CURRENCY.format(balances.bank) : "Not set"}</strong></div><button className="button button-outline" onClick={onSettings}>{balances ? "Update opening balances" : "Set opening balances"}</button></div>
-          <div className="card-surface settings-card"><span className="settings-card-icon blue"><Settings size={19} /></span><div><h3>Store profile</h3><p>Your store name appears in the dashboard and on your workspace.</p></div><StoreNameForm workspace={workspace} onRename={onRename} /></div>
-        </div>
-        <div className="data-notice"><AlertCircle size={16} /><span><strong>Local demo workspace</strong> — information is stored only in this browser on this device. No account login, cloud database, or secure backup is configured.</span></div>
-      </section>
+      <ModuleRouter
+        page={page}
+        workspace={workspace}
+        insights={insights}
+        readInsightIds={readInsightIds}
+        onMarkInsightRead={onMarkInsightRead}
+        onMarkAllInsightsRead={onMarkAllInsightsRead}
+        balances={balances}
+        onNavigate={onNavigate}
+        onAddSupplier={onAddSupplier}
+        onRemoveSupplier={onRemoveSupplier}
+        onAddEvent={onAddEvent}
+        onRemoveEvent={onRemoveEvent}
+        onSettings={onSettings}
+        onRename={onRename}
+        onRestore={onRestore}
+        onClearWorkspace={onClearWorkspace}
+      />
     );
   }
-  const descriptions = {
-    "Profit & Loss": ["Profit & Loss", "Sales less cost of goods sold and operating expenses. Inventory purchases are not counted as profit-and-loss expenses until the goods are sold."],
-    "Excel Import": ["Excel Import", "Upload, preview, and map spreadsheet records. Import is not connected in this dashboard-first release."],
-    Purchases: ["Purchases", "Record stock purchases to update product quantities and cash or bank movement. Stock acquisition is not treated as an operating expense."],
-    Sales: ["Sales", "Record product sales to update revenue, quantity on hand, cash or bank movement, and cost of goods sold."],
-    Suppliers: ["Suppliers", "Supplier records are not included in this dashboard-first release."],
-    "Product Analysis": ["Product Analysis", "Product sales and stock signals are derived from entries in this browser workspace."],
-    "Financial Risk": ["Financial Risk", "A connected accounting history is needed before meaningful risk analysis can be shown."],
-    "AI Business Advisor": ["AI Business Advisor", "Store-specific rule-based recommendations are available on the dashboard. No AI service is connected."],
-    "Events & Offers": ["Events & Offers", "Festival and offer planning will be available in a future release. No store-specific sales history is assumed."],
-    Reports: ["Reports", "Downloadable reports will be available in a future release."],
-    Notifications: ["Notifications", "Business alerts are derived from product stock, expiry dates, and recorded expenses."],
-  };
-  const [title, description] = descriptions[page] || [page, "This section is planned for a future release."];
-  const isInsights = page === "Notifications" || page === "AI Business Advisor" || page === "Product Analysis" || page === "Financial Risk";
   return (
     <section className="secondary-page">
-      <div className="page-title-row"><div><div className="eyebrow">FRIP WORKSPACE</div><h1>{title}</h1><p>{description}</p></div></div>
+      <div className="page-title-row"><div><div className="eyebrow">FRIP WORKSPACE</div><h1>{page}</h1><p>This section is unavailable.</p></div></div>
       <div className="card-surface module-placeholder">
-        <span className="placeholder-icon">{isInsights ? <Sparkles size={20} /> : <LayoutDashboard size={20} />}</span>
-        <h2>{isInsights ? "Insights based on your data" : "Dashboard-first release"}</h2>
-        <p>{isInsights ? "No external AI service is connected. Recommendations are generated only from records in this local browser workspace." : "This area is not implemented yet. Your dashboard and quick-entry tools are ready to use."}</p>
+        <span className="placeholder-icon"><LayoutDashboard size={20} /></span>
+        <h2>Page not found</h2>
+        <p>Choose an available section from the navigation.</p>
         <button className="button button-outline" onClick={onBack}><ArrowRight className="rotate-left" size={14} /> Return to dashboard</button>
       </div>
     </section>
@@ -1395,7 +1663,7 @@ function StoreNameForm({ workspace, onRename }) {
   );
 }
 
-function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct, onSaveBalances, onStartProduct, sourceTransaction }) {
+function EntryModal({ type, workspace, suppliers = [], onClose, onSaveTransaction, onSaveProduct, onSaveBalances, onStartProduct, sourceTransaction }) {
   const [error, setError] = useState("");
   const [form, setForm] = useState({
     date: localDateKey(),
@@ -1404,6 +1672,7 @@ function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct
     amount: "",
     description: "",
     productId: sourceTransaction?.productId || workspace.products[0]?.id || "",
+    supplierId: sourceTransaction?.supplierId || "",
     quantity: "1",
     unitPrice: sourceTransaction?.unitPrice ?? "",
     unitCost: sourceTransaction?.unitCost ?? "",
@@ -1429,6 +1698,17 @@ function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct
   const unitPrice = isSaleReturn
     ? sourceUnitPrice
     : Number(form.unitPrice || selectedProduct?.unitPrice || 0);
+  const activeCampaign = type === "sale" && selectedProduct
+    ? (workspace.events || []).find((campaign) =>
+        campaign.discount &&
+        campaign.startDate <= form.date &&
+        campaign.endDate >= form.date &&
+        (!campaign.productId || campaign.productId === selectedProduct.id),
+      )
+    : null;
+  const discountedUnitPrice = activeCampaign
+    ? Math.max(0, unitPrice * (1 - Number(activeCampaign.discount) / 100))
+    : unitPrice;
   const modalTitle = {
     sale: "Record a sale",
     expense: "Add an expense",
@@ -1511,7 +1791,9 @@ function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct
     }
     const enteredUnitCost = form.unitCost === "" ? selectedProduct.unitCost : Number(form.unitCost);
     const currentPrice = type === "sale"
-      ? Number(form.unitPrice || selectedProduct.unitPrice)
+      ? (activeCampaign
+          ? Math.max(0, Number(form.unitPrice || selectedProduct.unitPrice) * (1 - Number(activeCampaign.discount) / 100))
+          : Number(form.unitPrice || selectedProduct.unitPrice))
       : isSaleReturn
         ? sourceUnitPrice
         : type === "purchase_return"
@@ -1543,6 +1825,9 @@ function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct
       unitCost: type === "sale" || isSaleReturn ? saleCost : currentPrice,
       unitPrice: type === "sale" || isSaleReturn ? currentPrice : null,
       originalTransactionId: isReturn ? sourceTransaction.id : null,
+      supplierId: type === "purchase" ? form.supplierId || null : null,
+      campaignId: type === "sale" ? activeCampaign?.id || null : null,
+      discountPercent: type === "sale" ? activeCampaign ? Number(activeCampaign.discount) : 0 : 0,
     });
   }
 
@@ -1600,8 +1885,20 @@ function EntryModal({ type, workspace, onClose, onSaveTransaction, onSaveProduct
                 <input type="number" min="0" max="1000000000" step="0.01" value={form.unitCost || selectedProduct?.unitCost || ""} onChange={(event) => update("unitCost", event.target.value)} required />
               </FormField>
             )}
+            {activeCampaign && (
+              <div className="form-explainer">
+                Active offer: {activeCampaign.name} — {Number(activeCampaign.discount)}% discount. Selling price will be {CURRENCY.format(discountedUnitPrice)} per unit.
+              </div>
+            )}
+            {type === "purchase" && (
+              <FormField label="Supplier">
+                {suppliers.length
+                  ? <select value={form.supplierId} onChange={(event) => update("supplierId", event.target.value)}><option value="">Not specified</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select>
+                  : <span className="form-helper">No supplier contacts yet. Add one from the Suppliers section.</span>}
+              </FormField>
+            )}
             <FormField label="Payment method"><select value={form.paymentMethod} onChange={(event) => update("paymentMethod", event.target.value)}><option>Cash</option><option>Bank</option><option>UPI</option></select></FormField>
-            <div className="calculated-amount"><span>{type === "sale" ? "Sale total" : type === "purchase" ? "Purchase total" : isSaleReturn ? "Refund total" : "Supplier credit total"}</span><strong>{CURRENCY.format(quantity * (type === "sale" ? unitPrice : isSaleReturn ? sourceUnitPrice : Number(form.unitCost || selectedProduct?.unitCost || 0)))}</strong></div>
+            <div className="calculated-amount"><span>{type === "sale" ? "Sale total" : type === "purchase" ? "Purchase total" : isSaleReturn ? "Refund total" : "Supplier credit total"}</span><strong>{CURRENCY.format(quantity * (type === "sale" ? discountedUnitPrice : isSaleReturn ? sourceUnitPrice : Number(form.unitCost || selectedProduct?.unitCost || 0)))}</strong></div>
           </>}
           {type === "product" && <>
             <FormField label="Product name" required><input maxLength={100} placeholder="e.g. Basmati rice 5 kg" value={form.name} onChange={(event) => update("name", event.target.value)} required /></FormField>
