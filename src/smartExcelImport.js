@@ -1,9 +1,11 @@
 import * as XLSX from "xlsx";
 
 export const IMPORT_TYPES = ["sales", "expenses", "purchases", "inventory"];
-export const WORKBOOK_TYPES = ["inventory", "sales", "purchases", "expenses", "balances"];
+export const WORKBOOK_TYPES = ["inventory", "suppliers", "sales", "purchases", "expenses", "offers", "balances"];
 
 const HEADER_ALIASES = {
+  entryType: ["entry type", "type", "transaction type", "record type"],
+  month: ["month", "reporting month", "period"],
   date: ["date", "transaction date", "sale date", "expense date", "invoice date", "bill date", "purchase date", "entry date"],
   product: ["product", "product name", "item", "item name", "sku", "stock item"],
   quantity: ["quantity", "qty", "units", "sold qty", "purchase qty", "quantity sold", "quantity purchased"],
@@ -299,10 +301,13 @@ export function parseImportRows({ headers, rows, type, workspace, columnMap, fir
 
 function sheetTypeFromName(name) {
   const normalized = normalizeHeader(name);
+  if (/single.?sheet|ledger|monthly ledger|demo ledger|frip ledger/i.test(normalized)) return "ledger";
   if (/inventory|stock|opening/i.test(normalized)) return "inventory";
+  if (/supplier|vendor/i.test(normalized)) return "suppliers";
   if (/expense|cost/i.test(normalized)) return "expenses";
   if (/purchase|buy/i.test(normalized)) return "purchases";
   if (/sale|revenue|income/i.test(normalized)) return "sales";
+  if (/offer|promotion|event|campaign/i.test(normalized)) return "offers";
   if (/balance|opening/i.test(normalized)) return "balances";
   return null;
 }
@@ -323,6 +328,145 @@ function parseOpeningBalances(matrix, headerIndex) {
   return { cash, bank, date };
 }
 
+function parseNamedRows(matrix, headerIndex, type) {
+  const headers = (matrix[headerIndex] || []).map(normalizeHeader);
+  return matrix.slice(headerIndex + 1).map((row, index) => {
+    if (rowIsBlank(row)) return null;
+    const valueAt = (aliases) => {
+      const column = headers.findIndex((header) =>
+        aliases.some((alias) => normalizeHeader(alias) === header),
+      );
+      return column >= 0 ? row[column] : "";
+    };
+
+    if (type === "suppliers") {
+      const name = text(valueAt(["Supplier", "Supplier Name", "Vendor", "Name"]));
+      const contact = text(valueAt(["Contact", "Contact Person"]));
+      const phone = text(valueAt(["Phone", "Mobile", "Contact Number"]));
+      const email = text(valueAt(["Email", "Email Address"]));
+      const notes = text(valueAt(["Notes", "Remark", "Remarks"]));
+      return {
+        line: index + headerIndex + 2,
+        record: name ? { name, contact, phone, email, notes } : null,
+        errors: name ? [] : ["Supplier name is required."],
+      };
+    }
+
+    const name = text(valueAt(["Offer", "Offer Name", "Event", "Campaign", "Name"]));
+    const startDate = normalizeDate(valueAt(["Start Date", "Offer Start", "From"]));
+    const endDate = normalizeDate(valueAt(["End Date", "Offer End", "To"]));
+    const discountValue = text(valueAt(["Discount", "Discount %", "Discount Percent"]));
+    const discount = discountValue === "" ? null : numberValue(discountValue);
+    const appliesTo = text(valueAt(["Applies To", "Product", "Selected Product"]));
+    const notes = text(valueAt(["Notes", "Remark", "Remarks", "Description"]));
+    const errors = [];
+    if (!name) errors.push("Offer name is required.");
+    if (!startDate) errors.push("Start date is required.");
+    if (!endDate) errors.push("End date is required.");
+    if (endDate && startDate && endDate < startDate) errors.push("End date cannot be before start date.");
+    if (discount !== null && (!Number.isFinite(discount) || discount <= 0 || discount > 100)) {
+      errors.push("Discount must be between 1% and 100%.");
+    }
+    return {
+      line: index + headerIndex + 2,
+      record: name
+        ? { name, startDate, endDate, discount, productName: appliesTo === "Whole store" ? "" : appliesTo, notes }
+        : null,
+      errors,
+    };
+  }).filter(Boolean);
+}
+
+function buildSyntheticLedgerSheets(matrix, headerIndex) {
+  const headers = (matrix[headerIndex] || []).map((value) => String(value ?? "").trim());
+  const columnIndex = (aliases) => {
+    for (let index = 0; index < headers.length; index += 1) {
+      if (aliases.some((alias) => normalizeHeader(alias) === normalizeHeader(headers[index]))) return index;
+    }
+    return -1;
+  };
+  const entryIndex = columnIndex(["Entry Type", "Type", "Transaction Type"]);
+  const dateIndex = columnIndex(["Date", "Transaction Date"]);
+  const monthIndex = columnIndex(["Month", "Reporting Month"]);
+  const productIndex = columnIndex(["Product", "Product Name"]);
+  const categoryIndex = columnIndex(["Category", "Product Category"]);
+  const quantityIndex = columnIndex(["Quantity", "Qty", "Units"]);
+  const unitCostIndex = columnIndex(["Cost Per Unit", "Unit Cost", "Cost Price", "Purchase Price"]);
+  const unitPriceIndex = columnIndex(["Selling Price", "Unit Price", "Sale Price"]);
+  const amountIndex = columnIndex(["Amount", "Total"]);
+  const paymentIndex = columnIndex(["Payment Method", "Payment"]);
+  const supplierIndex = columnIndex(["Supplier", "Supplier Name"]);
+  const descriptionIndex = columnIndex(["Description", "Details"]);
+  const stockIndex = columnIndex(["Opening Stock", "Stock"]);
+  const lowStockIndex = columnIndex(["Low Stock", "Low Stock Threshold"]);
+  const expiryIndex = columnIndex(["Expiry Date", "Expiration Date"]);
+  const cashIndex = columnIndex(["Cash Balance", "Cash"]);
+  const bankIndex = columnIndex(["Bank Balance", "Bank"]);
+
+  const inventory = [["Product", "Category", "Opening Stock", "Cost Price", "Selling Price", "Low Stock", "Expiry Date"]];
+  const purchases = [["Purchase Date", "Product", "Quantity", "Purchase Price", "Amount", "Payment Method", "Supplier"]];
+  const sales = [["Sale Date", "Product", "Quantity", "Selling Price", "Amount", "Cost Per Unit", "Payment Method"]];
+  const expenses = [["Expense Date", "Description", "Category", "Amount", "Payment Method"]];
+  let openingBalances = null;
+
+  matrix.slice(headerIndex + 1).forEach((row) => {
+    if (rowIsBlank(row)) return;
+    const entryType = text(entryIndex >= 0 ? row[entryIndex] : "").toLowerCase();
+    const date = normalizeDate(dateIndex >= 0 ? row[dateIndex] : "");
+    const month = text(monthIndex >= 0 ? row[monthIndex] : "");
+    const recordDate = date || (month ? `${month}-01` : "");
+    const product = text(productIndex >= 0 ? row[productIndex] : "");
+    const category = text(categoryIndex >= 0 ? row[categoryIndex] : "");
+    const quantity = quantityIndex >= 0 ? row[quantityIndex] : "";
+    const unitCost = unitCostIndex >= 0 ? row[unitCostIndex] : "";
+    const unitPrice = unitPriceIndex >= 0 ? row[unitPriceIndex] : "";
+    const amount = amountIndex >= 0 ? row[amountIndex] : "";
+    const payment = paymentIndex >= 0 ? row[paymentIndex] : "";
+    const supplier = supplierIndex >= 0 ? row[supplierIndex] : "";
+    const description = descriptionIndex >= 0 ? row[descriptionIndex] : "";
+    const stock = stockIndex >= 0 ? row[stockIndex] : "";
+    const lowStock = lowStockIndex >= 0 ? row[lowStockIndex] : "";
+    const expiry = expiryIndex >= 0 ? row[expiryIndex] : "";
+
+    if (/opening.?inventory|inventory|opening stock/.test(entryType)) {
+      inventory.push([product, category, stock, unitCost, unitPrice, lowStock, expiry]);
+    } else if (/purchase|buy/.test(entryType)) {
+      purchases.push([recordDate, product, quantity, unitCost, amount, payment, supplier]);
+    } else if (/sale|revenue|income/.test(entryType)) {
+      sales.push([recordDate, product, quantity, unitPrice, amount, unitCost, payment]);
+    } else if (/expense|cost|rent|salary|utility|transport/.test(entryType)) {
+      expenses.push([recordDate, description, category, amount, payment]);
+    } else if (/opening.?balance|balance/.test(entryType)) {
+      openingBalances = {
+        cash: numberValue(cashIndex >= 0 ? row[cashIndex] : 0),
+        bank: numberValue(bankIndex >= 0 ? row[bankIndex] : 0),
+        date: recordDate,
+      };
+    }
+  });
+
+  const sheets = [];
+  const addSheet = (sheetName, type, matrixRows) => {
+    if (matrixRows.length <= 1) return;
+    sheets.push({
+      sheetName,
+      type,
+      detected: type,
+      headers: matrixRows[0].map(String),
+      matrix: matrixRows,
+      headerIndex: 0,
+      validCount: 0,
+      invalidCount: 0,
+      rows: [],
+    });
+  };
+  addSheet("Ledger - Opening Inventory", "inventory", inventory);
+  addSheet("Ledger - Purchases", "purchases", purchases);
+  addSheet("Ledger - Sales", "sales", sales);
+  addSheet("Ledger - Expenses", "expenses", expenses);
+  return { sheets, openingBalances };
+}
+
 export function analyzeWorkbook(workbook, workspace) {
   const sheets = [];
   let openingBalances = null;
@@ -332,6 +476,12 @@ export function analyzeWorkbook(workbook, workspace) {
     if (!sheet.matrix.length) continue;
     const detected = sheetTypeFromName(sheetName) || classifyHeaders(sheet.headers);
     if (!detected) continue;
+    if (detected === "ledger") {
+      const ledger = buildSyntheticLedgerSheets(sheet.matrix, sheet.headerIndex);
+      if (ledger.openingBalances) openingBalances = ledger.openingBalances;
+      sheets.push(...ledger.sheets);
+      continue;
+    }
     if (detected === "balances") {
       openingBalances = parseOpeningBalances(sheet.matrix, sheet.headerIndex);
       sheets.push({
@@ -363,6 +513,14 @@ export function analyzeWorkbook(workbook, workspace) {
   const virtualWorkspace = {
     products: workspace.products.map((product) => ({ ...product })),
   };
+  for (const type of ["suppliers", "offers"]) {
+    for (const sheet of sheets.filter((item) => item.type === type)) {
+      const parsed = parseNamedRows(sheet.matrix, sheet.headerIndex, type);
+      sheet.rows = parsed;
+      sheet.validCount = parsed.filter((row) => row.errors.length === 0).length;
+      sheet.invalidCount = parsed.length - sheet.validCount;
+    }
+  }
   const order = ["inventory", "purchases", "sales", "expenses"];
 
   for (const type of order) {

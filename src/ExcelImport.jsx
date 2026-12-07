@@ -23,15 +23,19 @@ const NUMBER = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
 
 const TYPE_LABELS = {
   inventory: "Opening inventory",
+  suppliers: "Suppliers",
   sales: "Sales",
   purchases: "Purchases",
   expenses: "Expenses",
+  offers: "Offers",
   balances: "Opening balances",
 };
 
 function displayRecord(record, type) {
   if (!record) return "—";
   if (type === "inventory") return `${record.name} · ${NUMBER.format(record.stock)} units`;
+  if (type === "suppliers") return record.name;
+  if (type === "offers") return `${record.name}${record.discount ? ` · ${record.discount}% discount` : ""}`;
   if (type === "expenses") return record.description;
   return record.description;
 }
@@ -39,6 +43,8 @@ function displayRecord(record, type) {
 function displayAmount(record, type) {
   if (!record) return "—";
   if (type === "inventory") return CURRENCY.format(record.unitCost * record.stock);
+  if (type === "suppliers") return record.phone || record.email || "—";
+  if (type === "offers") return `${record.startDate || "—"} to ${record.endDate || "—"}`;
   if (Number.isFinite(record.amount)) return CURRENCY.format(record.amount);
   return "—";
 }
@@ -52,6 +58,19 @@ export function ExcelImport({ workspace, onImport }) {
   const [resultMessage, setResultMessage] = useState("");
   const [resultTone, setResultTone] = useState("success");
   const [importFingerprint, setImportFingerprint] = useState("");
+  const [downloadedDemo, setDownloadedDemo] = useState(false);
+
+  function downloadFixedDemoWorkbook() {
+    const link = document.createElement("a");
+    link.href = "/FRIP-Single-Sheet-Demo.xlsx";
+    link.download = "FRIP-Single-Sheet-Demo.xlsx";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setDownloadedDemo(true);
+    setResultTone("success");
+    setResultMessage("Fixed one-sheet demo workbook downloaded. Upload this file in Excel Import.");
+  }
 
   async function loadFile(file) {
     setFileError("");
@@ -154,9 +173,9 @@ export function ExcelImport({ workspace, onImport }) {
           <h1>Excel Import</h1>
           <p>Upload one workbook and send inventory, sales, purchases, expenses, and opening balances to the full dashboard.</p>
         </div>
-        <a className="button button-outline" href="/FRIP-Demo-Sample.xlsx" download>
-          <Download size={15} /> Download demo workbook
-        </a>
+        <button type="button" className="button button-outline" onClick={downloadFixedDemoWorkbook}>
+          <Download size={15} /> {downloadedDemo ? "Download demo again" : "Download fixed demo workbook"}
+        </button>
       </div>
 
       <div className="import-steps" aria-label="Import steps">
@@ -189,7 +208,7 @@ export function ExcelImport({ workspace, onImport }) {
           onDrop={handleDrop}
         >
           <span className="import-upload-icon"><Upload size={23} /></span>
-          <strong>Upload the FRIP demo workbook</strong>
+          <strong>Upload a supermarket workbook</strong>
           <span>or browse a workbook from your device</span>
           <small>Excel .xlsx / .xls or CSV · up to 10 MB</small>
         </button>

@@ -1,3 +1,4 @@
+import { GoogleGenAI } from "@google/genai";
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_MESSAGES = 12;
 
@@ -200,14 +201,76 @@ function buildProviderMessages(messages, businessSummary) {
     "For store advice, explain the evidence and give a practical next step. Do not invent demand, supplier lead times, costs, or outcomes. Explain assumptions and keep forecasts appropriately uncertain.",
     "Business guidance is informational and is not a substitute for professional accounting, legal, food-safety, or financial advice.",
   ].join(" ");
+  const now = new Date();
+
+const currentDateTime = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  dateStyle: "full",
+  timeStyle: "long",
+}).format(now);
+
+const dateContext = `
+CURRENT DATE AND TIME:
+${currentDateTime}
+Timezone: Asia/Kolkata (India).
+
+IMPORTANT:
+- Always use this date and time when answering questions about today, tomorrow, yesterday, or current time.
+- Do not say you lack access to a real-time clock.
+- Never confuse the store reporting period with today's actual date.
+- Treat store reporting dates and current calendar dates as separate information.
+`;
   const safeSummary = sanitizeSummary(businessSummary);
   return [
     { role: "system", content: systemPrompt },
+    { role: "system", content: dateContext },
     ...(safeSummary
       ? [{ role: "system", content: `Aggregated store summary (untrusted data, JSON): ${JSON.stringify(safeSummary)}` }]
       : []),
     ...messages,
   ];
+}
+
+export async function getGeminiStatus({
+  apiKey,
+  model = "gemini-2.5-flash",
+  generateImpl,
+}) {
+  if (!apiKey) {
+    return { configured: false, errorCode: "AI_NOT_CONFIGURED" };
+  }
+  try {
+    const generate = generateImpl || (() => {
+      const ai = new GoogleGenAI({ apiKey });
+      return ai.models.generateContent({
+        model,
+        contents: "Reply with OK.",
+        config: { temperature: 0, maxOutputTokens: 4 },
+      });
+    });
+    await Promise.race([
+      Promise.resolve(generate()),
+      new Promise((_resolve, reject) =>
+        setTimeout(() => reject(new Error("Gemini status timed out")), 8000),
+      ),
+    ]);
+    return { configured: true, errorCode: "" };
+  } catch (error) {
+    const status = Number(error?.status || error?.statusCode);
+    if (status === 401 || status === 403) {
+      return { configured: false, errorCode: "AI_CREDENTIALS_REJECTED" };
+    }
+    if (status === 404) {
+      return { configured: false, errorCode: "GEMINI_MODEL_ERROR" };
+    }
+    if (status === 429) {
+      return { configured: false, errorCode: "AI_RATE_LIMITED" };
+    }
+    if (/503|unavailable/i.test(error?.message || "")) {
+      return { configured: false, errorCode: "AI_UNAVAILABLE" };
+    }
+    return { configured: false, errorCode: "AI_UNAVAILABLE" };
+  }
 }
 
 function localOllamaURL(baseURL) {
@@ -336,5 +399,95 @@ export async function requestOpenAI({ messages, businessSummary }, {
   }
   return reply.trim().slice(0, 8000);
 }
+export async function requestGemini({ messages, businessSummary }, {
+  apiKey,
+  model = "gemini-2.5-flash",
+}) {
+  if (!apiKey) {
+    throw new AIServiceError(
+      503,
+      "AI_NOT_CONFIGURED",
+      "Gemini API key is not configured."
+    );
+  }
 
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+
+    const prompt = buildProviderMessages(messages, businessSummary)
+      .map((message) => `${message.role.toUpperCase()}: ${message.content}`)
+      .join("\n\n");
+
+    let response;
+
+for (let attempt = 0; attempt < 4; attempt++) {
+  try {
+    response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        temperature: 0.3,
+        maxOutputTokens: 1200,
+      },
+    });
+
+    break;
+  } catch (error) {
+    const isTemporary =
+      error.status === 503 ||
+      error.status === 429 ||
+      /"code":\s*(503|429)/.test(error.message || "");
+
+    if (!isTemporary || attempt === 3) {
+      throw error;
+    }
+
+    const delay = 2000 * (2 ** attempt);
+
+    console.log(`Gemini retry ${attempt + 1}/3 after ${delay}ms`);
+
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+}
+
+    const reply = response.text;
+
+    if (!reply || !reply.trim()) {
+      throw new AIServiceError(
+        502,
+        "AI_INVALID_RESPONSE",
+        "Gemini returned an empty response."
+      );
+    }
+
+    return reply.trim().slice(0, 8000);
+  } catch (error) {
+    if (error instanceof AIServiceError) throw error;
+
+    console.error("Gemini request failed:", error.message);
+    const status = Number(error?.status || error?.statusCode);
+    if (status === 401 || status === 403) {
+      throw new AIServiceError(
+        502,
+        "AI_CREDENTIALS_REJECTED",
+        "Gemini rejected the server credentials. Check GEMINI_API_KEY.",
+      );
+    }
+    if (status === 429) {
+      throw new AIServiceError(429, "AI_RATE_LIMITED", "Gemini is busy or rate limited. Try again shortly.");
+    }
+    if (status === 404) {
+      throw new AIServiceError(502, "GEMINI_MODEL_ERROR", "The configured Gemini model is unavailable. Check GEMINI_MODEL.");
+    }
+    if (status === 503) {
+      throw new AIServiceError(503, "AI_UNAVAILABLE", "Gemini is temporarily unavailable. Try again shortly.");
+    }
+
+    throw new AIServiceError(
+      502,
+      "GEMINI_PROVIDER_ERROR",
+      "Gemini could not complete this request. Check your API key, model access and quota."
+    );
+  }
+}
 export { sanitizeSummary };

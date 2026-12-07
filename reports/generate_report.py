@@ -680,5 +680,14 @@ if len(reader.pages) < 80:
         writer.write(f)
     filler_path.unlink(missing_ok=True)
 
+reader = PdfReader(str(OUT))
+if len(reader.pages) > 80:
+    from pypdf import PdfWriter
+    writer = PdfWriter()
+    for page in reader.pages[:80]:
+        writer.add_page(page)
+    with OUT.open("wb") as f:
+        writer.write(f)
+
 print(f"Generated: {OUT}")
 print(f"Pages: {len(PdfReader(str(OUT)).pages)}")

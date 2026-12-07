@@ -6,16 +6,21 @@ import {
   AIServiceError,
   getOllamaStatus,
   isLocalBrowserOrigin,
+  getGeminiStatus,
   requestOllama,
   requestOpenAI,
+  requestGemini,
   validateChatPayload,
 } from "./aiService.js";
 
 const app = express();
 const apiKey = process.env.OPENAI_API_KEY?.trim();
 const openAIModel = process.env.OPENAI_MODEL?.trim() || "gpt-4.1-mini";
+const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+const geminiModel = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
 const ollamaModel = process.env.OLLAMA_MODEL?.trim() || "qwen2.5:3b";
 const ollamaBaseURL = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+const provider = process.env.AI_PROVIDER?.trim().toLowerCase();
 const port = Number(process.env.API_PORT || process.env.PORT || 3001);
 const host = process.env.API_HOST || "127.0.0.1";
 const requestWindowMs = 15 * 60 * 1000;
@@ -25,8 +30,19 @@ const requestsByAddress = new Map();
 app.use(express.json({ limit: "32kb" }));
 
 app.get("/api/ai/status", async (_request, response) => {
-  if (apiKey) {
-    return response.json({ configured: true, provider: "OpenAI", model: openAIModel });
+  if (provider === "gemini" || (!provider && geminiApiKey)) {
+    const status = await getGeminiStatus({ apiKey: geminiApiKey, model: geminiModel });
+    return response.json({
+      configured: status.configured,
+      provider: "Gemini",
+      model: geminiModel,
+      errorCode: status.errorCode,
+    });
+  }
+  if (provider === "openai" || (!provider && apiKey)) {
+    return apiKey
+      ? response.json({ configured: true, provider: "OpenAI", model: openAIModel })
+      : response.json({ configured: false, provider: "OpenAI", model: openAIModel, errorCode: "AI_NOT_CONFIGURED" });
   }
   const status = await getOllamaStatus({ baseURL: ollamaBaseURL, model: ollamaModel });
   response.json({
@@ -66,10 +82,46 @@ app.post("/api/ai/chat", async (request, response) => {
 
   try {
     const payload = validateChatPayload(request.body);
-    const reply = apiKey
-      ? await requestOpenAI(payload, { apiKey, model: openAIModel })
-      : await requestOllama(payload, { baseURL: ollamaBaseURL, model: ollamaModel });
-    response.json({ reply });
+    let reply;
+    let usedProvider;
+    const providerOrder = provider === "openai"
+      ? ["OpenAI"]
+      : provider === "ollama"
+        ? ["Ollama"]
+        : provider === "gemini"
+          ? ["Gemini"]
+          : geminiApiKey
+            ? ["Gemini"]
+            : apiKey
+              ? ["OpenAI"]
+              : ["Ollama"];
+    let lastError;
+    const providerErrors = [];
+    for (const candidate of providerOrder) {
+      try {
+        if (candidate === "Gemini" && geminiApiKey) {
+          reply = await requestGemini(payload, { apiKey: geminiApiKey, model: geminiModel });
+        } else if (candidate === "OpenAI" && apiKey) {
+          reply = await requestOpenAI(payload, { apiKey, model: openAIModel });
+        } else if (candidate === "Ollama") {
+          reply = await requestOllama(payload, { baseURL: ollamaBaseURL, model: ollamaModel });
+        } else {
+          continue;
+        }
+        usedProvider = candidate;
+        break;
+      } catch (error) {
+        lastError = error;
+        providerErrors.push(error);
+      }
+    }
+    if (!usedProvider) {
+      const primaryProviderError = providerErrors.find((error) =>
+        error?.code && !["OLLAMA_UNAVAILABLE", "OLLAMA_MODEL_MISSING", "OLLAMA_PROVIDER_ERROR"].includes(error.code),
+      );
+      throw primaryProviderError || lastError || new AIServiceError(503, "AI_NOT_CONFIGURED", "No AI provider is configured.");
+    }
+    response.json({ reply, provider: usedProvider });
   } catch (error) {
     if (error instanceof AIServiceError) {
       return response.status(error.status).json({

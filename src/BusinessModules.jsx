@@ -8,6 +8,7 @@ import {
   Bell,
   Bot,
   CalendarDays,
+  Copy,
   Download,
   Lightbulb,
   LoaderCircle,
@@ -17,7 +18,9 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   Trash2,
+  RotateCcw,
   TrendingDown,
   TrendingUp,
   UserRound,
@@ -28,6 +31,12 @@ import { buildAdvisorChatSummary } from "./advisorChatContext";
 import { analyzeProductPerformance, buildFinancialRiskSignals, calculateProfitLoss } from "./businessAnalytics";
 import { answerLocalAdvisor } from "./localAdvisor";
 import { validateWorkspaceBackup } from "./workspaceBackup";
+import { buildInventoryPlan } from "./inventoryPlanner";
+import { buildCashFlowForecast } from "./cashFlowForecast";
+import { buildSalesIntelligence } from "./salesIntelligence";
+import { buildPromotionPlan } from "./promotionOptimizer";
+import { analyzeDataQuality } from "./dataQualityAssistant";
+import { buildSupplierIntelligence } from "./supplierIntelligence";
 
 const CURRENCY = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -420,16 +429,255 @@ export function AdvisorModule({ workspace, onNavigate }) {
     { id: "events", label: "Offers" },
   ];
   const visibleInsights = filter === "all" ? insights : insights.filter((item) => item.category === filter);
+  const inventoryPlan = buildInventoryPlan(workspace, analysis, localToday());
+  const priorityStock = inventoryPlan
+    .filter((item) => item.status !== "Healthy")
+    .slice(0, 6);
+  const expiryRiskValue = inventoryPlan.reduce((total, item) => total + item.expiryRiskValue, 0);
+  const reorderUnits = priorityStock.reduce((total, item) => total + item.reorderUnits, 0);
+  const cashFlow = buildCashFlowForecast(workspace, localToday());
+  const lowestProjection = cashFlow.projections.length
+    ? cashFlow.projections[cashFlow.projections.length - 1]
+    : null;
+  const cashStatusTone = cashFlow.openingConfigured && lowestProjection?.amount !== null
+    ? lowestProjection.amount < 0
+      ? "red"
+      : cashFlow.net30d < 0
+        ? "amber"
+        : "blue"
+    : "amber";
+  const salesIntelligence = buildSalesIntelligence(workspace, localToday());
+  const promotionPlan = buildPromotionPlan(workspace, localToday());
+  const dataQuality = analyzeDataQuality(workspace, localToday());
+  const supplierIntelligence = buildSupplierIntelligence(workspace, localToday());
   return (
     <section className="secondary-page">
       <ModuleHeader eyebrow="BUSINESS ADVISOR" title="Business Advisor" description="Prioritized actions based on recorded stock, sales, costs, expenses, and upcoming offers." />
-      <div className="advisor-disclaimer"><Sparkles size={16} /><span><strong>Explainable, data-derived recommendations</strong><small>These checks are calculated locally. Open-ended AI chat uses OpenAI only when configured; bounded store context is sent only while its option is enabled.</small></span></div>
+      <div className="advisor-disclaimer"><Sparkles size={16} /><span><strong>Explainable, data-derived recommendations</strong><small>These checks are calculated locally. Open-ended AI chat uses Gemini, OpenAI, or local Ollama when configured; bounded store context is sent only while its option is enabled.</small></span></div>
       <div className="advisor-metrics">
         <div className="advisor-metric"><span>Sales · last 30 days</span><strong>{CURRENCY.format(metrics.sales)}</strong><small>{metrics.salesChange === null ? "No comparable prior sales recorded" : `${metrics.salesChange >= 0 ? "+" : ""}${metrics.salesChange.toFixed(1)}% vs previous 30 days`}</small></div>
         <div className="advisor-metric"><span>Gross profit · estimate</span><strong>{metrics.grossProfit === null ? "Insufficient cost data" : CURRENCY.format(metrics.grossProfit)}</strong><small>Net sales less recorded sale cost</small></div>
         <div className="advisor-metric"><span>Expenses · last 30 days</span><strong>{CURRENCY.format(metrics.expenses)}</strong><small>From non-cancelled expense entries</small></div>
         <div className="advisor-metric"><span>Stock at recorded cost</span><strong>{CURRENCY.format(metrics.inventoryCost)}</strong><small>{NUMBER.format(metrics.productCount)} products in workspace</small></div>
       </div>
+      <Card title="AI Inventory Planner" description="14-day reorder estimates based on the latest 30-day recorded demand.">
+        <div className="inventory-planner-summary">
+          <div><span>Suggested reorder units</span><strong>{NUMBER.format(reorderUnits)}</strong><small>Across {priorityStock.length ? priorityStock.length : "0"} priority item{priorityStock.length === 1 ? "" : "s"}</small></div>
+          <div><span>Expiry risk at recorded cost</span><strong>{CURRENCY.format(expiryRiskValue)}</strong><small>Expired or expiring within 30 days</small></div>
+          <div><span>Planning basis</span><strong>14 days</strong><small>Based on active sales records</small></div>
+        </div>
+        {priorityStock.length ? (
+          <div className="inventory-plan-list">
+            {priorityStock.map((item) => (
+              <article className="inventory-plan-item" key={item.id}>
+                <span className={`insight-dot ${item.tone}`} />
+                <div className="inventory-plan-main">
+                  <strong>{item.name}</strong>
+                  <small>{item.category} · {item.demandDirection}</small>
+                  <p>
+                    {item.stockCoverageDays === null
+                      ? "No 30-day demand is recorded."
+                      : `${item.stockCoverageDays.toFixed(1)} days of stock coverage at recent demand.`}
+                  </p>
+                </div>
+                <div className="inventory-plan-values">
+                  <span><small>On hand</small><strong>{NUMBER.format(item.stock)}</strong></span>
+                  <span><small>Sold/30d</small><strong>{NUMBER.format(item.unitsSold30d)}</strong></span>
+                  <span><small>Suggested reorder</small><strong>{NUMBER.format(item.reorderUnits)}</strong></span>
+                </div>
+                <button type="button" className="text-link" onClick={() => onNavigate("Purchases")}>
+                  Review purchase <ArrowRight size={12} />
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <EmptyState>No urgent inventory planning signals. Recheck shelf counts and demand regularly.</EmptyState>
+        )}
+        <p className="inventory-plan-disclaimer">Suggestions are planning estimates, not confirmed purchase orders. Verify physical stock, shelf life, pack sizes, supplier lead times, and demand before buying.</p>
+      </Card>
+      <Card title="AI Cash-Flow Forecast" description="Projection based on recorded cash/bank/UPI movements over the latest 30 days.">
+        <div className="cash-flow-summary">
+          <div><span>Current recorded cash position</span><strong>{cashFlow.currentBalance === null ? "Not set" : CURRENCY.format(cashFlow.currentBalance)}</strong><small>{cashFlow.openingConfigured ? `Cash ${CURRENCY.format(cashFlow.cashBalance)} · Bank/UPI ${CURRENCY.format(cashFlow.bankBalance)}` : "Set opening balances in Accounts or Settings."}</small></div>
+          <div><span>Latest 30-day net movement</span><strong>{cashFlow.net30d === undefined ? "Not available" : CURRENCY.format(cashFlow.net30d)}</strong><small>Inflow {CURRENCY.format(cashFlow.inflow30d)} · Outflow {CURRENCY.format(cashFlow.outflow30d)}</small></div>
+          <div><span>Average net movement/day</span><strong>{cashFlow.openingConfigured ? CURRENCY.format(cashFlow.netDailyAverage) : "Not available"}</strong><small>{cashFlow.status}</small></div>
+        </div>
+        {cashFlow.openingConfigured ? (
+          <>
+            <div className="cash-projection-list">
+              {cashFlow.projections.map((projection) => (
+                <article className={`cash-projection ${projection.amount < 0 ? "risk" : ""}`} key={projection.days}>
+                  <span>{projection.days}-day outlook</span>
+                  <strong>{CURRENCY.format(projection.amount)}</strong>
+                  <small>{projection.amount < 0 ? "Projected negative balance" : "Based on recent average movement"}</small>
+                </article>
+              ))}
+            </div>
+            <div className={`cash-flow-status ${cashStatusTone}`}>
+              <span className={`insight-dot ${cashStatusTone}`} />
+              <div>
+                <strong>{lowestProjection.amount < 0 ? "Plan for a cash shortfall" : cashFlow.net30d < 0 ? "Review outgoing cash" : "No immediate cash shortfall detected"}</strong>
+                <p>{lowestProjection.amount < 0
+                  ? "The 90-day projection falls below zero at the recent net-movement rate."
+                  : cashFlow.net30d < 0
+                    ? "Recent outflows exceed inflows. Review purchases and expenses before committing to new spending."
+                    : "Recent inflows cover recorded outflows, but this is a planning estimate rather than a guaranteed forecast."}</p>
+              </div>
+              <button type="button" className="text-link" onClick={() => onNavigate("Accounts")}>Review accounts <ArrowRight size={12} /></button>
+            </div>
+          </>
+        ) : (
+          <div className="cash-flow-status amber">
+            <span className="insight-dot amber" />
+            <div><strong>Configure opening balances</strong><p>Cash and bank projections require a starting cash position and opening date.</p></div>
+            <button type="button" className="text-link" onClick={() => onNavigate("Settings")}>Open settings <ArrowRight size={12} /></button>
+          </div>
+        )}
+        <p className="inventory-plan-disclaimer">Forecast excludes unpaid invoices, future events not entered as transactions, supplier credit terms, and seasonal changes. Verify recorded balances before decisions.</p>
+      </Card>
+      <Card title="AI Sales Intelligence" description={`Product and category signals for ${formatDate(salesIntelligence.periodStart)} – ${formatDate(salesIntelligence.periodEnd)}.`}>
+        <div className="sales-intelligence-grid">
+          <section className="sales-intelligence-column">
+            <div className="sales-intelligence-heading"><strong>Top recorded sellers</strong><small>Latest 30 days</small></div>
+            {salesIntelligence.topProducts.length ? salesIntelligence.topProducts.map((item) => (
+              <div className="sales-intelligence-row" key={item.id}>
+                <span><strong>{item.name}</strong><small>{item.category}</small></span>
+                <span><strong>{NUMBER.format(item.currentUnits)} units</strong><small>{CURRENCY.format(item.currentRevenue)}</small></span>
+              </div>
+            )) : <EmptyState>No recent product sales are recorded.</EmptyState>}
+          </section>
+          <section className="sales-intelligence-column">
+            <div className="sales-intelligence-heading"><strong>Declining demand</strong><small>Compared with prior 30 days</small></div>
+            {salesIntelligence.decliningProducts.length ? salesIntelligence.decliningProducts.map((item) => (
+              <div className="sales-intelligence-row" key={item.id}>
+                <span><strong>{item.name}</strong><small>{item.previousUnits} prior units</small></span>
+                <span><strong>{item.changePercent?.toFixed(1)}%</strong><small>{item.currentUnits} latest units</small></span>
+              </div>
+            )) : <EmptyState>No comparable product decline detected.</EmptyState>}
+          </section>
+          <section className="sales-intelligence-column">
+            <div className="sales-intelligence-heading"><strong>Slow movers</strong><small>Stock with no recent sales</small></div>
+            {salesIntelligence.slowMovingProducts.length ? salesIntelligence.slowMovingProducts.map((item) => (
+              <div className="sales-intelligence-row" key={item.id}>
+                <span><strong>{item.name}</strong><small>{item.category}</small></span>
+                <span><strong>{NUMBER.format(item.stock)} units</strong><small>No sales/30d</small></span>
+              </div>
+            )) : <EmptyState>No slow-moving stock detected.</EmptyState>}
+          </section>
+        </div>
+        {salesIntelligence.categoryPerformance.length > 0 && (
+          <div className="sales-category-list">
+            {salesIntelligence.categoryPerformance.slice(0, 6).map((category) => (
+              <div className="sales-category-row" key={category.name}>
+                <span><strong>{category.name}</strong><small>{category.changePercent === null ? "No prior-period category sales" : `${category.changePercent >= 0 ? "+" : ""}${category.changePercent.toFixed(1)}% vs prior 30 days`}</small></span>
+                <strong>{CURRENCY.format(category.currentRevenue)}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="sales-intelligence-action">
+          <p>Use these signals for shelf review and purchase planning, not as a demand guarantee.</p>
+          <button type="button" className="text-link" onClick={() => onNavigate("Product Analysis")}>Open product analysis <ArrowRight size={12} /></button>
+        </div>
+      </Card>
+      <Card title="AI Promotion Optimizer" description="Readiness checks for active and upcoming recorded offers.">
+        {promotionPlan.length ? (
+          <div className="promotion-plan-list">
+            {promotionPlan.slice(0, 8).map((item) => (
+              <article className="promotion-plan-item" key={item.id}>
+                <span className={`insight-dot ${item.tone}`} />
+                <div className="promotion-plan-main">
+                  <div><strong>{item.name}</strong><span className={`campaign-status ${item.status.toLowerCase()}`}>{item.status}</span></div>
+                  <small>{formatDate(item.startDate)} – {formatDate(item.endDate)} · {item.discount ? `${item.discount}% discount` : "No discount"} · {item.productName}</small>
+                  <p>{item.stockShortfall > 0
+                    ? `Projected demand may exceed stock by ${NUMBER.format(item.stockShortfall)} units.`
+                    : item.estimatedMarginPerUnit !== null
+                      ? `Estimated discounted margin is ${CURRENCY.format(item.estimatedMarginPerUnit)} per unit.`
+                      : "Verify pricing and unit costs before the promotion."}</p>
+                </div>
+                <div className="promotion-plan-values">
+                  <span><small>Stock</small><strong>{NUMBER.format(item.stock)}</strong></span>
+                  <span><small>Sold/30d</small><strong>{NUMBER.format(item.demandUnits)}</strong></span>
+                  <span><small>Projected demand</small><strong>{NUMBER.format(item.projectedDemand)}</strong></span>
+                </div>
+                <div className={`promotion-readiness ${item.tone}`}>{item.readiness}</div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <EmptyState>No active or upcoming offers are recorded. Add an offer to evaluate promotion readiness.</EmptyState>
+        )}
+        {promotionPlan.length > 0 && (
+          <div className="sales-intelligence-action">
+            <p>Promotion estimates depend on recorded stock, sales, price, and cost data.</p>
+            <button type="button" className="text-link" onClick={() => onNavigate("Events & Offers")}>Review offers <ArrowRight size={12} /></button>
+          </div>
+        )}
+      </Card>
+      <Card title="AI Data Quality Assistant" description="Checks that reduce accounting, inventory, and AI-analysis errors.">
+        <div className="data-quality-summary">
+          <div className={`data-quality-score ${dataQuality.score >= 90 ? "good" : dataQuality.score >= 70 ? "review" : "critical"}`}>
+            <strong>{dataQuality.score}</strong>
+            <span>/ 100</span>
+          </div>
+          <div className="data-quality-summary-main">
+            <strong>{dataQuality.status} data readiness</strong>
+            <small>{dataQuality.totals.activeTransactions} active transactions · {dataQuality.totals.products} products · {dataQuality.issues.length} issue{dataQuality.issues.length === 1 ? "" : "s"}</small>
+          </div>
+        </div>
+        {dataQuality.issues.length ? (
+          <div className="data-quality-list">
+            {dataQuality.issues.map((issue) => (
+              <article className="data-quality-item" key={issue.id}>
+                <span className={`insight-dot ${issue.tone}`} />
+                <div><strong>{issue.title}</strong><p>{issue.detail}</p></div>
+                <button type="button" className="text-link" onClick={() => onNavigate(issue.target)}>
+                  Review <ArrowRight size={12} />
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <EmptyState>No major data-quality issues were detected. Keep reviewing source entries regularly.</EmptyState>
+        )}
+      </Card>
+      <Card title="AI Supplier Intelligence" description={`Spend concentration and supplier trends for ${formatDate(supplierIntelligence.periodStart)} – ${formatDate(supplierIntelligence.periodEnd)}.`}>
+        {supplierIntelligence.suppliers.length ? (
+          <>
+            <div className="supplier-intelligence-summary">
+              <div><span>Recorded supplier spend</span><strong>{CURRENCY.format(supplierIntelligence.totalSpend)}</strong><small>All-time linked net purchase value</small></div>
+              <div><span>Largest supplier</span><strong>{supplierIntelligence.topSupplier?.name || "None"}</strong><small>{supplierIntelligence.topSupplier?.concentrationPercent.toFixed(1)}% of linked supplier spend</small></div>
+              <div><span>Spend concentration risk</span><strong>{supplierIntelligence.highConcentration.length ? "Review concentration" : "Balanced"}</strong><small>{supplierIntelligence.highConcentration.length ? "A supplier contributes at least 60% of linked spend." : "No single supplier reaches 60% of linked spend."}</small></div>
+            </div>
+            <div className="supplier-intelligence-grid">
+              <section className="supplier-intelligence-column">
+                <div className="supplier-intelligence-heading"><strong>Top suppliers</strong><small>Net purchase value</small></div>
+                {supplierIntelligence.suppliers.map((supplier) => (
+                  <div className="supplier-intelligence-row" key={supplier.name}>
+                    <span><strong>{supplier.name}</strong><small>{supplier.purchaseEntries} purchases · {supplier.returnEntries} returns</small></span>
+                    <span><strong>{CURRENCY.format(supplier.allTime)}</strong><small>{supplier.concentrationPercent.toFixed(1)}% share</small></span>
+                  </div>
+                ))}
+              </section>
+              <section className="supplier-intelligence-column">
+                <div className="supplier-intelligence-heading"><strong>Rising 30-day spend</strong><small>Vs prior 30 days</small></div>
+                {supplierIntelligence.risingSuppliers.length ? supplierIntelligence.risingSuppliers.map((supplier) => (
+                  <div className="supplier-intelligence-row" key={supplier.name}>
+                    <span><strong>{supplier.name}</strong><small>{CURRENCY.format(supplier.previous)} prior period</small></span>
+                    <span><strong>+{supplier.changePercent.toFixed(1)}%</strong><small>{CURRENCY.format(supplier.current)} latest</small></span>
+                  </div>
+                )) : <EmptyState>No supplier spend increased by at least 20%.</EmptyState>}
+              </section>
+            </div>
+          </>
+        ) : (
+          <EmptyState>Link purchases to suppliers to generate concentration and spend trends.</EmptyState>
+        )}
+        <div className="sales-intelligence-action">
+          <p>Supplier rankings use recorded purchase and return value only, not delivery quality or contract terms.</p>
+          <button type="button" className="text-link" onClick={() => onNavigate("Suppliers")}>Review suppliers <ArrowRight size={12} /></button>
+        </div>
+      </Card>
       <Card title="Recommended actions" description={`${insights.length} data-based item${insights.length === 1 ? "" : "s"} to review · ${metrics.start} to ${metrics.end}`}>
         <div className="advisor-filters" role="group" aria-label="Filter recommendations">
           {filters.map((item) => <button key={item.id} className={`advisor-filter ${filter === item.id ? "active" : ""}`} onClick={() => setFilter(item.id)}>{item.label}{item.id === "all" ? ` (${insights.length})` : ` (${insights.filter((insight) => insight.category === item.id).length})`}</button>)}
@@ -449,23 +697,42 @@ export function AdvisorModule({ workspace, onNavigate }) {
             : "Add products and record sales or expenses to get data-based recommendations."}</EmptyState>}
       </Card>
       {!metrics.financialEntryCount && <div className="module-notice"><AlertCircle size={15} />No recent financial entries were found for this 30-day view. Sales and profit metrics may show zero until dated records are added.</div>}
-      <AdvisorChat workspace={workspace} analysis={analysis} />
+      <AdvisorChat workspace={workspace} analysis={analysis} onNavigate={onNavigate} />
     </section>
   );
 }
 
-function AdvisorChat({ workspace, analysis }) {
+function AdvisorChat({ workspace, analysis, onNavigate }) {
   const [serviceStatus, setServiceStatus] = useState({ state: "checking", provider: "", model: "" });
+  const [providerErrorCode, setProviderErrorCode] = useState("");
   const [includeSummary, setIncludeSummary] = useState(true);
   const [input, setInput] = useState("");
-  const [messages, setMessages] = useState([{
+  const welcomeMessage = {
     id: "welcome",
     role: "assistant",
     content: "Hi! Ask me about pricing, stock planning, reducing waste, or running your store. I’ll be clear when your records don’t contain enough information.",
-  }]);
+  };
+  const [messages, setMessages] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("frip-advisor-chat") || "null");
+      return Array.isArray(saved) && saved.length ? saved.slice(-12) : [welcomeMessage];
+    } catch {
+      return [welcomeMessage];
+    }
+  });
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [failedQuestion, setFailedQuestion] = useState("");
+  const [copiedMessageId, setCopiedMessageId] = useState("");
+  const [feedback, setFeedback] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("frip-advisor-feedback") || "{}");
+    } catch {
+      return {};
+    }
+  });
   const messagesEndRef = useRef(null);
+  const requestControllerRef = useRef(null);
   const suggestedQuestions = [
     "Which products need restocking?",
     "How are my sales trending?",
@@ -486,10 +753,14 @@ function AdvisorChat({ workspace, analysis }) {
           ollamaRunning: Boolean(status.ollamaRunning),
           modelInstalled: Boolean(status.modelInstalled),
         });
-        if (status.configured && status.provider === "OpenAI") setIncludeSummary(false);
+        setProviderErrorCode(status.errorCode || "");
+        if (status.configured && ["OpenAI", "Gemini"].includes(status.provider)) setIncludeSummary(false);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setServiceStatus({ state: "offline", provider: "", model: "" });
+        if (!controller.signal.aborted) {
+          setServiceStatus({ state: "offline", provider: "", model: "" });
+          setProviderErrorCode("AI_UNAVAILABLE");
+        }
       });
     return () => controller.abort();
   }, []);
@@ -497,6 +768,58 @@ function AdvisorChat({ workspace, analysis }) {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [messages, sending]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("frip-advisor-chat", JSON.stringify(messages.slice(-12)));
+    } catch {
+      // Chat persistence is optional; the live conversation still works if storage is unavailable.
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("frip-advisor-feedback", JSON.stringify(feedback));
+    } catch {
+      // Feedback persistence is optional.
+    }
+  }, [feedback]);
+
+  function clearChat() {
+    setMessages([welcomeMessage]);
+    setInput("");
+    setError("");
+    setFailedQuestion("");
+  }
+
+  function exportChat() {
+    const text = messages.map((message) =>
+      `${message.role === "assistant" ? "FRIP Assistant" : "You"}: ${message.content}`,
+    ).join("\n\n");
+    const blob = new Blob([`FRIP AI Advisor Conversation\n\n${text}\n`], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `frip-advisor-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function copyMessage(message) {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopiedMessageId(message.id);
+      window.setTimeout(() => setCopiedMessageId(""), 1500);
+    } catch {
+      setError("Clipboard access is unavailable in this browser.");
+    }
+  }
+
+  function stopResponse() {
+    requestControllerRef.current?.abort();
+  }
 
   async function submitQuestion(question) {
     const content = question.trim();
@@ -506,23 +829,27 @@ function AdvisorChat({ workspace, analysis }) {
       return;
     }
 
-    const userMessage = { id: `${Date.now()}-user`, role: "user", content };
+    const userMessage = { id: `${Date.now()}-user`, role: "user", content, timestamp: new Date().toISOString() };
     const conversation = [...messages, userMessage].slice(-12);
     setMessages(conversation);
     setInput("");
     setError("");
+    setFailedQuestion("");
 
     if (serviceStatus.state !== "ready") {
       const reply = answerLocalAdvisor(content, { workspace, analysis, includeSummary });
-      setMessages([...conversation, { id: `${Date.now()}-assistant`, role: "assistant", content: reply }]);
+      setMessages([...conversation, { id: `${Date.now()}-assistant`, role: "assistant", content: reply, timestamp: new Date().toISOString(), provider: "Local rules" }]);
       return;
     }
 
     setSending(true);
+    const controller = new AbortController();
+    requestControllerRef.current = controller;
     try {
       const response = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           messages: conversation.map(({ role, content: messageContent }) => ({ role, content: messageContent })),
           businessSummary: includeSummary ? buildAdvisorChatSummary(workspace, analysis) : null,
@@ -531,11 +858,35 @@ function AdvisorChat({ workspace, analysis }) {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error?.message || "The assistant could not answer. Try again.");
       if (typeof result.reply !== "string" || !result.reply.trim()) throw new Error("The assistant returned an empty reply. Try again.");
-      setMessages((current) => [...current, { id: `${Date.now()}-assistant`, role: "assistant", content: result.reply }]);
+      setMessages((current) => [...current, {
+        id: `${Date.now()}-assistant`,
+        role: "assistant",
+        content: result.reply,
+        timestamp: new Date().toISOString(),
+        provider: result.provider || serviceStatus.provider,
+      }]);
     } catch (requestError) {
-      setError(requestError.message || "Could not reach the assistant. Check the API server and try again.");
+      if (requestError.name === "AbortError") {
+        setError("Response stopped.");
+      } else {
+        const message = requestError.message || "Could not reach the assistant. Check the API server and try again.";
+        setError(message);
+        setFailedQuestion(content);
+        const localReply = answerLocalAdvisor(content, { workspace, analysis, includeSummary });
+        setMessages((current) => [
+          ...current,
+          {
+            id: `${Date.now()}-assistant`,
+            role: "assistant",
+            content: `AI provider unavailable. Local store check:\n\n${localReply}`,
+            timestamp: new Date().toISOString(),
+            provider: "Local fallback",
+          },
+        ]);
+      }
     } finally {
       setSending(false);
+      requestControllerRef.current = null;
     }
   }
 
@@ -553,7 +904,9 @@ function AdvisorChat({ workspace, analysis }) {
           ? serviceStatus.ollamaRunning
             ? "Local assistant · Ollama model missing"
             : "Local assistant · Ollama not running"
-          : "Local assistant · OpenAI not configured"
+          : serviceStatus.provider === "Gemini"
+            ? "Local assistant · Gemini not configured"
+            : "Local assistant · OpenAI not configured"
         : "Local assistant · API unavailable";
   const isLocalMode = serviceStatus.state === "not-configured" || serviceStatus.state === "offline";
   const setupMessage = serviceStatus.state === "offline"
@@ -562,9 +915,17 @@ function AdvisorChat({ workspace, analysis }) {
       ? serviceStatus.ollamaRunning
         ? `Ollama is running, but ${serviceStatus.model} is not installed. Run "ollama pull ${serviceStatus.model}" in a terminal; no API key is needed.`
         : `Install and start Ollama, then run "ollama pull ${serviceStatus.model}" in a terminal. No API key is needed.`
-      : "Open-ended AI requires a server-side OPENAI_API_KEY. The local assistant still answers common store questions.";
-  const contextLabel = !isLocalMode && serviceStatus.provider === "OpenAI"
-    ? "Share store context with OpenAI"
+      : serviceStatus.provider === "Gemini"
+        ? providerErrorCode === "AI_CREDENTIALS_REJECTED"
+          ? "Gemini rejected the server credentials. Rotate or replace GEMINI_API_KEY, then restart the API."
+          : providerErrorCode === "GEMINI_MODEL_ERROR"
+            ? `Gemini model ${serviceStatus.model} is unavailable for this key/account. Set GEMINI_MODEL to an accessible model.`
+            : providerErrorCode === "AI_UNAVAILABLE"
+              ? "Gemini could not be reached. Check internet access and retry; local rule-based answers remain available."
+              : "Configure GEMINI_API_KEY on the server to enable Gemini. The local assistant still answers common store questions."
+        : "Configure OPENAI_API_KEY on the server to enable OpenAI. The local assistant still answers common store questions.";
+  const contextLabel = !isLocalMode && ["OpenAI", "Gemini"].includes(serviceStatus.provider)
+    ? `Share store context with ${serviceStatus.provider}`
     : !isLocalMode && serviceStatus.provider === "Ollama"
       ? "Use store context with local Ollama"
       : "Use local store context";
@@ -572,9 +933,19 @@ function AdvisorChat({ workspace, analysis }) {
   return (
     <Card title="Ask FRIP" description="Ask about your store records, operations, and business questions.">
       <div className="advisor-chat">
-        <div className={`advisor-chat-status ${isLocalMode ? "local" : serviceStatus.state}`} role="status">
-          <span className="advisor-chat-status-dot" />
-          <strong>{statusLabel}</strong>
+        <div className="advisor-chat-toolbar">
+          <div className={`advisor-chat-status ${isLocalMode ? "local" : serviceStatus.state}`} role="status">
+            <span className="advisor-chat-status-dot" />
+            <strong>{statusLabel}</strong>
+          </div>
+          <div className="advisor-chat-tools">
+            <button type="button" className="advisor-chat-tool" onClick={exportChat} disabled={messages.length <= 1}>
+              <Download size={12} /> Export
+            </button>
+            <button type="button" className="advisor-chat-tool" onClick={clearChat} disabled={messages.length <= 1 && !input}>
+              <Trash2 size={12} /> Clear chat
+            </button>
+          </div>
         </div>
         {isLocalMode && <p className="advisor-chat-setup">{setupMessage}</p>}
         <div className="advisor-chat-prompts" role="group" aria-label="Suggested questions">
@@ -589,11 +960,44 @@ function AdvisorChat({ workspace, analysis }) {
             </button>
           ))}
         </div>
+        {analysis.insights.length > 0 && (
+          <div className="advisor-chat-actions-list" aria-label="Evidence-backed advisor actions">
+            {analysis.insights.slice(0, 3).map((item) => (
+              <article className="advisor-chat-action" key={item.id}>
+                <div>
+                  <strong>{item.title}</strong>
+                  <small>{item.evidence}</small>
+                </div>
+                <button type="button" onClick={() => onNavigate(item.target)}>
+                  Review <ArrowRight size={11} />
+                </button>
+              </article>
+            ))}
+          </div>
+        )}
         <div className="advisor-chat-messages" aria-live="polite" aria-label="Conversation">
           {messages.map((message) => (
             <article className={`advisor-chat-message ${message.role}`} key={message.id}>
               <span className="advisor-chat-avatar">{message.role === "assistant" ? <Bot size={15} /> : <UserRound size={15} />}</span>
-              <div><strong>{message.role === "assistant" ? "FRIP Assistant" : "You"}</strong><p>{message.content}</p></div>
+              <div>
+                <strong>{message.role === "assistant" ? "FRIP Assistant" : "You"}</strong>
+                {message.timestamp && (
+                  <time>
+                    {new Intl.DateTimeFormat("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }).format(new Date(message.timestamp))}
+                  </time>
+                )}
+                <p>{message.content}</p>
+                {message.role === "assistant" && message.id !== "welcome" && (
+                  <div className="advisor-chat-message-tools">
+                    <button type="button" className="advisor-chat-copy" onClick={() => void copyMessage(message)} title="Copy response">
+                      <Copy size={11} /> {copiedMessageId === message.id ? "Copied" : "Copy"}
+                    </button>
+                    {message.provider && <span className="advisor-chat-provider">{message.provider}</span>}
+                    <button type="button" className={feedback[message.id] === "helpful" ? "active" : ""} onClick={() => setFeedback((current) => ({ ...current, [message.id]: "helpful" }))}>Helpful</button>
+                    <button type="button" className={feedback[message.id] === "not-helpful" ? "active" : ""} onClick={() => setFeedback((current) => ({ ...current, [message.id]: "not-helpful" }))}>Not helpful</button>
+                  </div>
+                )}
+              </div>
             </article>
           ))}
           {sending && <div className="advisor-chat-loading"><LoaderCircle size={15} className="spin" /> Thinking…</div>}
@@ -610,8 +1014,8 @@ function AdvisorChat({ workspace, analysis }) {
                 ? "The conversation and selected store context stay on this device and are sent to your local Ollama model."
                 : "Only the conversation is sent to Ollama running on this device; no store context is attached."
               : includeSummary
-                ? "Sends 30-day totals/categories, 6-month trends, up to 50 product summaries, supplier names/purchase totals, offers, account balances, and recommendations to OpenAI. Transaction descriptions, customer data, and supplier contacts are excluded."
-                : "Store sharing is off by default. OpenAI will answer from your message only; turn this on when you want store-specific replies."}</small>
+                ? `Sends 30-day totals/categories, 6-month trends, up to 50 product summaries, supplier names/purchase totals, offers, account balances, and recommendations to ${serviceStatus.provider}. Transaction descriptions, customer data, and supplier contacts are excluded.`
+                : `Store sharing is off by default. ${serviceStatus.provider} will answer from your message only; turn this on when you want store-specific replies.`}</small>
         </div>
         <form className="advisor-chat-form" onSubmit={sendMessage}>
           <label className="sr-only" htmlFor="advisor-chat-input">Ask the FRIP assistant</label>
@@ -632,13 +1036,28 @@ function AdvisorChat({ workspace, analysis }) {
           />
           <div className="advisor-chat-actions">
             <span>Enter to send · Shift+Enter for a new line</span>
-            <button type="submit" className="button button-primary" disabled={serviceStatus.state === "checking" || sending || !input.trim()}>
-              {sending ? <LoaderCircle size={14} className="spin" /> : <Send size={14} />} Send
-            </button>
+            {sending ? (
+              <button type="button" className="button button-secondary" onClick={stopResponse}>
+                <Square size={12} fill="currentColor" /> Stop
+              </button>
+            ) : (
+              <button type="submit" className="button button-primary" disabled={serviceStatus.state === "checking" || !input.trim()}>
+                <Send size={14} /> Send
+              </button>
+            )}
           </div>
-          {error && <p className="advisor-chat-error" role="alert">{error}</p>}
+          {error && (
+            <div className="advisor-chat-error" role="alert">
+              <span>{error}</span>
+              {failedQuestion && (
+                <button type="button" onClick={() => void submitQuestion(failedQuestion)}>
+                  <RotateCcw size={11} /> Retry
+                </button>
+              )}
+            </div>
+          )}
         </form>
-        <p className="advisor-chat-disclaimer">{isLocalMode ? "Local replies use simple rules and recorded totals; they are not generated AI advice." : "AI answers can be inaccurate; OpenAI API usage may incur charges."} Verify important financial, legal, food-safety, and operational decisions.</p>
+        <p className="advisor-chat-disclaimer">{isLocalMode ? "Local replies use simple rules and recorded totals; they are not generated AI advice." : `AI answers can be inaccurate; ${serviceStatus.provider} API usage may incur charges.`} Verify important financial, legal, food-safety, and operational decisions.</p>
       </div>
     </Card>
   );
@@ -977,7 +1396,7 @@ export function SettingsModule({ workspace, onRename, onRestore, onClearWorkspac
         </div>
         <div className="card-surface settings-card">
           <span className="settings-card-icon danger"><Trash2 size={19} /></span>
-          <div><h3>Clear workspace data</h3><p>Erase data across all modules, including import history, so you can import the demo workbook again.</p></div>
+          <div><h3>Clear workspace data</h3><p>Erase data across all modules, including import history, so you can import a workbook again.</p></div>
           <div className="settings-balance-row"><span>Records to erase</span><strong>{NUMBER.format(recordCount)}</strong></div>
           <button type="button" className="button button-danger" onClick={onClearWorkspace}><Trash2 size={14} /> Erase all workspace data</button>
         </div>

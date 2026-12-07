@@ -9,6 +9,7 @@ npm install
 npm run dev
 ```
 
+
 Create a production build with `npm run build`.
 
 ## Backend foundation (Phase 1)
@@ -58,6 +59,23 @@ npm run api:dev
 
 Ollama runs locally at `http://127.0.0.1:11434`; configure `OLLAMA_BASE_URL` or `OLLAMA_MODEL` in `.env` to use another local Ollama URL or model. The AI API checks whether the server and model are available and shows setup instructions in the Advisor. Ollama model downloads use disk space and local memory. The API binds to `127.0.0.1` by default; do not expose this unauthenticated demo API publicly.
 
-OpenAI is an optional alternative: configure `OPENAI_API_KEY` and optionally `OPENAI_MODEL` in `.env`. If a key is set, OpenAI takes precedence over Ollama; keep it server-side. An OpenAI API account is required and usage may incur charges.
+Gemini and OpenAI are optional cloud alternatives:
 
-Local Ollama context stays on this device. When OpenAI is used, external store-context sharing is **off by default**; enable the chat’s **Share store context with OpenAI** option only when you want store-specific AI answers. That request sends 30-day totals/categories and 6-month trends, up to 50 product summaries (names, stock, price/cost, expiry, recent sales/margin), supplier names and purchase totals, upcoming offers, account balances, and current recommendations. Raw transaction descriptions, customer data, and supplier contact details are excluded. With sharing off, OpenAI answers from the conversation only.
+```env
+AI_PROVIDER=gemini
+GEMINI_API_KEY=your-key
+GEMINI_MODEL=gemini-2.5-flash
+```
+
+or:
+
+```env
+AI_PROVIDER=openai
+OPENAI_API_KEY=your-key
+OPENAI_MODEL=gpt-4.1-mini
+```
+
+If `AI_PROVIDER` is empty, Gemini is selected when `GEMINI_API_KEY` is set, then OpenAI is selected when `OPENAI_API_KEY` is set, and Ollama is used as the fallback. Keep every provider key server-side. Cloud API usage may incur charges.
+
+Local Ollama context stays on this device. When Gemini or OpenAI is used, external store-context sharing is **off by default**; enable the chat’s **Share store context** option only when you want store-specific AI answers. That request sends 30-day totals/categories and 6-month trends, up to 50 product summaries (names, stock, price/cost, expiry, recent sales/margin), supplier names and purchase totals, upcoming offers, account balances, and current recommendations. Raw transaction descriptions, customer data, and supplier contact details are excluded. With sharing off, the cloud provider answers from the conversation only.
+

@@ -641,12 +641,10 @@ function App() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(clearedWorkspace));
     } catch (error) {
       console.error("Could not clear the FRIP browser workspace.", error);
-      setStorageError(true);
       showToast("Could not clear workspace data because browser storage is unavailable.", "error");
       return;
     }
     setWorkspace(clearedWorkspace);
-    setStorageError(false);
     setNotificationOpen(false);
     setModal(null);
     setSearch("");
@@ -818,6 +816,7 @@ function App() {
         const products = [...previousState.products];
         const transactions = [...previousState.transactions];
         const suppliers = [...(previousState.suppliers || [])];
+        const events = [...(previousState.events || [])];
 
         if (inventoryBatch) {
           inventoryBatch.rows.forEach((record) => {
@@ -827,6 +826,13 @@ function App() {
               id: makeId(),
               createdAt: new Date().toISOString(),
             });
+          });
+        }
+
+        if (batches.some((batch) => batch.type === "suppliers")) {
+          batches.find((batch) => batch.type === "suppliers").rows.forEach((record) => {
+            if (suppliers.some((supplier) => supplier.name.toLowerCase() === record.name.toLowerCase())) return;
+            suppliers.unshift({ ...record, id: makeId(), createdAt: new Date().toISOString() });
           });
         }
 
@@ -869,11 +875,30 @@ function App() {
           });
         }
 
+        if (batches.some((batch) => batch.type === "offers")) {
+          batches.find((batch) => batch.type === "offers").rows.forEach((record) => {
+            const product = record.productName
+              ? products.find((item) => item.name.toLowerCase() === record.productName.toLowerCase())
+              : null;
+            events.unshift({
+              name: record.name,
+              startDate: record.startDate,
+              endDate: record.endDate,
+              discount: record.discount,
+              productId: product?.id || null,
+              notes: record.notes || "",
+              id: makeId(),
+              createdAt: new Date().toISOString(),
+            });
+          });
+        }
+
         return {
           ...previousState,
           products,
           transactions,
           suppliers,
+          events,
           importHistory: importFingerprint
             ? [{ fingerprint: importFingerprint, importedAt: new Date().toISOString(), count: importedCount }, ...(previousState.importHistory || [])].slice(0, 100)
             : previousState.importHistory || [],

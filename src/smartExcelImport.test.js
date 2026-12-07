@@ -103,6 +103,45 @@ test("rejects opening inventory that would duplicate existing products", () => {
   assert.match(rows[0].errors.join(" "), /already exists/);
 });
 
+test("splits a single ledger sheet into inventory, purchase, sale, and expense batches", async () => {
+  const XLSX = await import("xlsx");
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ["Month", "Entry Type", "Date", "Product", "Category", "Quantity", "Cost Per Unit", "Selling Price", "Amount", "Payment Method", "Supplier", "Description", "Opening Stock", "Low Stock", "Expiry Date", "Cash Balance", "Bank Balance"],
+    ["December 2026", "Opening Inventory", "2026-12-01", "Milk", "Dairy", "", 40, 60, 4000, "Cash", "", "Opening stock", 100, 20, "2027-01-10", "", ""],
+    ["December 2026", "Sale", "2026-12-05", "Milk", "Dairy", 10, 40, 60, 600, "UPI", "", "Sale", "", "", "", "", ""],
+    ["December 2026", "Expense", "2026-12-06", "", "Rent", "", "", "", 5000, "Bank", "", "Shop rent", "", "", "", "", ""],
+    ["December 2026", "Opening Balance", "2026-12-01", "", "", "", "", "", "", "", "", "Opening", "", "", "", 20000, 50000],
+  ]), "FRIP Single Ledger");
+
+  const plan = analyzeWorkbook(workbook, emptyWorkspace);
+  assert.equal(plan.openingBalances.cash, 20000);
+  assert.equal(plan.openingBalances.bank, 50000);
+  assert.equal(plan.sheets.find((sheet) => sheet.type === "inventory").validCount, 1);
+  assert.equal(plan.sheets.find((sheet) => sheet.type === "sales").validCount, 1);
+  assert.equal(plan.sheets.find((sheet) => sheet.type === "expenses").validCount, 1);
+});
+
+test("imports supplier and promotion sheets into named batches", async () => {
+  const XLSX = await import("xlsx");
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ["Supplier", "Contact", "Phone", "Email", "Notes"],
+    ["Fresh Farms", "Rahul", "9876543210", "rahul@example.com", "Dairy supplier"],
+  ]), "Suppliers");
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ["Offer", "Start Date", "End Date", "Discount", "Applies To", "Notes"],
+    ["Milk Week", "2026-12-01", "2026-12-10", 10, "Milk", "Weekly promotion"],
+  ]), "Offers");
+
+  const plan = analyzeWorkbook(workbook, { products: [] });
+  const suppliers = plan.sheets.find((sheet) => sheet.type === "suppliers");
+  const offers = plan.sheets.find((sheet) => sheet.type === "offers");
+  assert.equal(suppliers.validCount, 1);
+  assert.equal(offers.validCount, 1);
+  assert.equal(offers.rows[0].record.productName, "Milk");
+});
+
 test("analyzes a complete demo workbook across inventory and transaction sheets", async () => {
   const XLSX = await import("xlsx");
   const workbook = XLSX.utils.book_new();

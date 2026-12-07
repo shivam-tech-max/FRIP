@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AIServiceError,
+  getGeminiStatus,
   getOllamaStatus,
   isLocalBrowserOrigin,
   requestOllama,
@@ -82,9 +83,11 @@ test("sends the configured key only to OpenAI and returns the assistant reply", 
   assert.equal(requestUrl, "https://api.openai.com/v1/chat/completions");
   assert.equal(requestOptions.headers.Authorization, "Bearer server-only-test-key");
   assert.equal(JSON.parse(requestOptions.body).model, "test-model");
-  assert.equal(JSON.parse(requestOptions.body).messages[1].content.includes("rawTransactions"), false);
-  assert.equal(JSON.parse(requestOptions.body).messages[1].content.includes("Test product"), true);
-  assert.equal(JSON.parse(requestOptions.body).messages[1].content.includes("extraPrivateField"), false);
+  const providerMessages = JSON.parse(requestOptions.body).messages;
+  const serializedProviderInput = providerMessages.map((message) => message.content).join("\n");
+  assert.equal(serializedProviderInput.includes("rawTransactions"), false);
+  assert.equal(serializedProviderInput.includes("Test product"), true);
+  assert.equal(serializedProviderInput.includes("extraPrivateField"), false);
   assert.equal(reply, "Review your expense trend.");
 });
 
@@ -100,6 +103,23 @@ test("returns a useful configuration error and sanitizes provider auth failures"
     }),
     (error) => error instanceof AIServiceError && error.status === 502 && !error.message.includes("server-only-test-key"),
   );
+});
+
+test("checks Gemini credentials and model availability without exposing the key", async () => {
+  const unavailable = await getGeminiStatus({
+    apiKey: "server-only-gemini-key",
+    model: "missing-model",
+    generateImpl: async () => { throw { status: 404 }; },
+  });
+  assert.equal(unavailable.configured, false);
+  assert.equal(unavailable.errorCode, "GEMINI_MODEL_ERROR");
+
+  const configured = await getGeminiStatus({
+    apiKey: "server-only-gemini-key",
+    model: "gemini-2.5-flash",
+    generateImpl: async () => ({ text: "OK" }),
+  });
+  assert.deepEqual(configured, { configured: true, errorCode: "" });
 });
 
 test("detects an installed local Ollama model without requiring a key", async () => {
@@ -137,8 +157,9 @@ test("sends chat and sanitized store context to local Ollama without authorizati
   assert.equal(body.model, "qwen2.5:3b");
   assert.equal(body.stream, false);
   assert.equal(requestOptions.headers.Authorization, undefined);
-  assert.match(body.messages[1].content, /"sales":500/);
-  assert.equal(body.messages[1].content.includes("rawTransactions"), false);
+  const serializedProviderInput = body.messages.map((message) => message.content).join("\n");
+  assert.match(serializedProviderInput, /"sales":500/);
+  assert.equal(serializedProviderInput.includes("rawTransactions"), false);
   assert.equal(reply, "Review low-stock items.");
 });
 

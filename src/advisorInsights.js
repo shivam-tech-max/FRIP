@@ -209,6 +209,7 @@ export function analyzeBusinessData(workspace, today) {
 
   return {
     metrics,
+    products,
     insights: insights.sort((a, b) => a.priority - b.priority || a.title.localeCompare(b.title)),
     hasEnoughData: current.length > 0 || products.length > 0,
   };
